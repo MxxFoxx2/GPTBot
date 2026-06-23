@@ -144,6 +144,11 @@ GENERIC_ENTITY_NAMES = {
     "tool",
 }
 
+DEFAULT_RELATED_ITEMS_PER_ENTITY = 5
+MAX_RELATED_ITEMS_PER_ENTITY = 10
+DEFAULT_ADDONS_PER_MOD = DEFAULT_RELATED_ITEMS_PER_ENTITY
+MAX_ADDONS_PER_MOD = MAX_RELATED_ITEMS_PER_ENTITY
+
 STRICT_SEARCH_MARKERS = (
     "строго",
     "только официальные",
@@ -341,6 +346,7 @@ class SearchPlan:
     profile_name: str
     queries: list[str]
     include_domains: list[str] = field(default_factory=list)
+    allow_unofficial_sources: bool = False
     candidate_pool_target: int = 0
     verified_candidates: list["CandidateVerification"] = field(default_factory=list)
     latest_versions: list["VersionResolution"] = field(default_factory=list)
@@ -851,6 +857,23 @@ def requested_recommendation_count(query: str) -> int:
     return max(useful_counts, default=0)
 
 
+def requested_addons_per_mod(query: str) -> int:
+    normalized = query.lower()
+    patterns = (
+        r"\bпо\s+(\d{1,2})\s+(?:аддон\w*|плагин\w*|расширен\w*|интеграц\w*|пример\w*|шаблон\w*)\b",
+        r"\b(\d{1,2})\s+(?:аддон\w*|плагин\w*|расширен\w*|интеграц\w*|пример\w*|шаблон\w*)\s+(?:к|для)\s+(?:кажд\w*|ним|них|мод\w*|инструмент\w*|библиотек\w*|сервис\w*)\b",
+        r"\b(\d{1,2})\s+(?:addons?|plugins?|extensions?|integrations?|examples?|templates?)\s+(?:each|per\s+(?:mod|item|tool|library|service)|for\s+each)\b",
+        r"\b(?:each|per\s+(?:mod|item|tool|library|service))\s+(\d{1,2})\s+(?:addons?|plugins?|extensions?|integrations?|examples?|templates?)\b",
+    )
+    counts: list[int] = []
+    for pattern in patterns:
+        counts.extend(int(match) for match in re.findall(pattern, normalized))
+    useful_counts = [count for count in counts if count > 0]
+    if not useful_counts:
+        return DEFAULT_RELATED_ITEMS_PER_ENTITY
+    return min(max(useful_counts), MAX_RELATED_ITEMS_PER_ENTITY)
+
+
 def recommendation_result_limit(query: str) -> int:
     requested = requested_recommendation_count(query)
     if requested <= 0:
@@ -868,6 +891,66 @@ def candidate_pool_target(query: str) -> int:
 def looks_like_fact_locked_search(query: str) -> bool:
     normalized = query.lower()
     return any(marker in normalized for marker in STRICT_SEARCH_MARKERS)
+
+
+def allows_unofficial_sources(query: str) -> bool:
+    normalized = query.lower()
+    markers = (
+        "неофициаль",
+        "не официаль",
+        "unofficial",
+        "third-party",
+        "third party",
+        "community",
+        "сторонн",
+        "пользовательск",
+    )
+    return any(marker in normalized for marker in markers)
+
+
+def has_minecraft_addon_intent(query: str) -> bool:
+    normalized = query.lower()
+    return any(marker in normalized for marker in ("аддон", "addon", "addons", "extension", "расширен"))
+
+
+def has_related_item_intent(query: str) -> bool:
+    normalized = query.lower()
+    markers = (
+        "аддон",
+        "addon",
+        "addons",
+        "плагин",
+        "plugin",
+        "plugins",
+        "расширен",
+        "extension",
+        "extensions",
+        "интеграц",
+        "integration",
+        "integrations",
+        "пример",
+        "example",
+        "examples",
+        "шаблон",
+        "template",
+        "templates",
+    )
+    return any(marker in normalized for marker in markers)
+
+
+def related_item_search_label(query: str) -> str:
+    normalized = query.lower()
+    if any(marker in normalized for marker in ("интеграц", "integration")):
+        return "integrations"
+    if any(marker in normalized for marker in ("пример", "example")):
+        return "examples"
+    if any(marker in normalized for marker in ("шаблон", "template")):
+        return "templates"
+    if any(marker in normalized for marker in ("плагин", "plugin")):
+        return "plugins"
+    if any(marker in normalized for marker in ("расширен", "extension")):
+        return "extensions"
+    return "addons"
 
 
 def determine_search_mode(query: str) -> str:
@@ -960,8 +1043,10 @@ def minecraft_search_variants(query: str) -> list[str]:
     suffix = " ".join(part for part in (loader, version) if part)
     base = f"minecraft {topic} mods {suffix}".strip()
     variants = [base, f"minecraft tech mods {suffix}".strip()]
-    if any(marker in normalized for marker in ("аддон", "addon", "addons", "extension")):
+    if has_minecraft_addon_intent(query):
         variants.append(f"minecraft {topic} addons {suffix}".strip())
+    if allows_unofficial_sources(query) or has_minecraft_addon_intent(query):
+        variants.append(f"minecraft unofficial community mods addons {suffix}".strip())
     return [variant for variant in variants if variant]
 
 
@@ -1063,11 +1148,20 @@ def profile_search_variants(query: str, profile: DomainProfile) -> list[str]:
 
 def build_search_plan(query: str) -> SearchPlan:
     profile = select_domain_profile(query)
+    allow_unofficial = allows_unofficial_sources(query) or (
+        profile.name == "minecraft_mods"
+        and has_minecraft_addon_intent(query)
+        and not looks_like_fact_locked_search(query)
+    )
     max_queries = 8 if looks_like_recommendation_search(query) else max(1, 1 + WEB_SEARCH_RECOMMENDATION_EXTRA_QUERIES)
     raw_queries = [
         query,
         *profile_search_variants(query, profile),
-        *[template.format(query=query) for template in profile.seed_queries if template != "{query}"],
+        *[
+            template.format(query=query)
+            for template in profile.seed_queries
+            if template != "{query}" and not (allow_unofficial and "official" in template.lower())
+        ],
     ]
     queries: list[str] = []
     seen: set[str] = set()
@@ -1082,7 +1176,8 @@ def build_search_plan(query: str) -> SearchPlan:
     return SearchPlan(
         profile_name=profile.name,
         queries=queries or [query],
-        include_domains=list(profile.trusted_domains),
+        include_domains=[] if allow_unofficial else list(profile.trusted_domains),
+        allow_unofficial_sources=allow_unofficial,
         candidate_pool_target=candidate_pool_target(query) if looks_like_recommendation_search(query) else WEB_SEARCH_MAX_RESULTS,
     )
 
@@ -1322,10 +1417,13 @@ def provider_web_search(
     providers.append(("duckduckgo", lambda: duckduckgo_web_search(query, limit)))
     for name, provider in providers:
         try:
-            return provider()
+            results = filter_results_by_domains(provider(), include_domains)
+            if results:
+                return unique_search_results(results, limit)
+            logger.info("%s search provider returned no usable results for %r", name, query)
         except SearchProviderError as exc:
             logger.info("%s search provider failed for %r: %s", name, query, exc)
-    logger.warning("All search providers failed for query %r", query)
+    logger.warning("All search providers failed or returned no usable results for query %r", query)
     return []
 
 
@@ -1688,7 +1786,7 @@ def add_missing_core_candidate_verifications(
         return results
     constraints = query_constraints(query, plan.profile_name)
     known_entities = extract_allowed_entities(results)
-    augmented = list(results)
+    verified_priority_results: list[dict[str, str]] = []
     for candidate in candidates:
         if candidate_in_allowed_entities(candidate, known_entities):
             continue
@@ -1697,11 +1795,107 @@ def add_missing_core_candidate_verifications(
         if verification.latest_version:
             plan.latest_versions.append(verification.latest_version)
         if verification.include_in_answer:
-            augmented.append(result_from_candidate_verification(verification))
+            verified_priority_results.append(result_from_candidate_verification(verification))
             known_entities.add(candidate)
         else:
             plan.verification_notes.append(f"{candidate}: {verification.caveats or 'not confirmed'}")
-    return augmented
+    return [*verified_priority_results, *results]
+
+
+def add_minecraft_addon_results(
+    query: str,
+    plan: SearchPlan,
+    results: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    if plan.profile_name != "minecraft_mods" or not has_minecraft_addon_intent(query):
+        return results
+    candidates = core_recall_candidates(query, plan.profile_name)
+    if not candidates:
+        return results
+    addons_per_base = requested_addons_per_mod(query)
+    result_limit = plan.candidate_pool_target or candidate_pool_target(query)
+    base_limit = max(1, min(4, result_limit // (addons_per_base + 1)))
+    addon_bases = [
+        candidate
+        for candidate in candidates
+        if any(normalized_name_contains(result, candidate) for result in results)
+    ][:base_limit]
+    if not addon_bases:
+        return results
+
+    addons_by_base: dict[str, list[dict[str, str]]] = {
+        base: modrinth_search_request(f"{base} addon", addons_per_base, index="relevance")
+        for base in addon_bases
+    }
+    expanded: list[dict[str, str]] = []
+    inserted_bases: set[str] = set()
+    for result in results:
+        expanded.append(result)
+        base = next(
+            (
+                candidate
+                for candidate in addon_bases
+                if candidate not in inserted_bases and normalized_name_contains(result, candidate)
+            ),
+            "",
+        )
+        if base:
+            inserted_bases.add(base)
+            expanded.extend(addons_by_base.get(base, []))
+    return expanded
+
+
+def add_related_item_results(
+    query: str,
+    plan: SearchPlan,
+    results: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    if plan.profile_name == "minecraft_mods":
+        return add_minecraft_addon_results(query, plan, results)
+    if looks_like_fact_locked_search(query) or not has_related_item_intent(query):
+        return results
+    related_limit = requested_addons_per_mod(query)
+    result_limit = plan.candidate_pool_target or candidate_pool_target(query)
+    base_limit = max(1, min(4, result_limit // (related_limit + 1)))
+    label = related_item_search_label(query)
+    bases: list[tuple[str, dict[str, str]]] = []
+    seen: set[str] = set()
+    for result in results:
+        base = title_entity(result.get("title", "")) or slug_entity_from_url(result.get("url", ""))
+        key = base.lower()
+        if not base or key in seen:
+            continue
+        bases.append((base, result))
+        seen.add(key)
+        if len(bases) >= base_limit:
+            break
+    if not bases:
+        return results
+
+    expanded: list[dict[str, str]] = []
+    inserted_urls: set[str] = set()
+    base_urls = {result.get("url", "") for _base, result in bases}
+    for base, result in bases:
+        expanded.append(result)
+        inserted_urls.add(result.get("url", ""))
+        related_results = provider_web_search(
+            f"{base} {label}",
+            related_limit,
+            search_depth=TAVILY_SEARCH_DEPTH,
+            include_domains=plan.include_domains,
+        )
+        for related in related_results:
+            url = related.get("url", "")
+            if url in inserted_urls or url in base_urls:
+                continue
+            expanded.append(related)
+            inserted_urls.add(url)
+    for result in results:
+        url = result.get("url", "")
+        if url and url not in inserted_urls:
+            expanded.append(result)
+            inserted_urls.add(url)
+    return expanded
 
 
 def package_name_from_latest_query(query: str) -> str:
@@ -1861,9 +2055,13 @@ def web_search_with_plan(query: str) -> tuple[list[dict[str, str]], SearchPlan]:
             search_depth=TAVILY_RECOMMENDATION_SEARCH_DEPTH,
             include_domains=plan.include_domains,
         )
-        results.extend(filter_results_for_profile(fetched, plan.profile_name))
+        if plan.allow_unofficial_sources:
+            results.extend(fetched)
+        else:
+            results.extend(filter_results_for_profile(fetched, plan.profile_name))
     results = unique_search_results(results, result_limit)
     results = add_missing_core_candidate_verifications(query, plan, results)
+    results = add_related_item_results(query, plan, results)
     return unique_search_results(results, result_limit), plan
 
 
@@ -2169,7 +2367,9 @@ def exact_lookup_was_recorded(context: WebSearchAugmentation) -> bool:
     plan = context.search_plan
     if not plan:
         return False
-    return bool(plan.verified_candidates or plan.latest_versions)
+    if any(candidate.include_in_answer for candidate in plan.verified_candidates):
+        return True
+    return any(version.confidence == "high" and bool(version.source_url) for version in plan.latest_versions)
 
 
 def weak_negative_claim_text() -> str:

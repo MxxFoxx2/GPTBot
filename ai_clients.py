@@ -94,6 +94,15 @@ def configure_ai_dependencies(get_history: GetHistory) -> None:
     _get_history = get_history
 
 
+async def close_ai_clients() -> None:
+    if gemini_client is None:
+        return
+    aclient = getattr(gemini_client, "aio", None)
+    close = getattr(aclient, "aclose", None)
+    if close is not None:
+        await close()
+
+
 async def get_history_rows(user_id: int) -> list[aiosqlite.Row]:
     if _get_history is None:
         raise RuntimeError("AI dependencies are not configured")

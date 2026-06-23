@@ -10,10 +10,10 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, Message, PreCheckoutQuery
+from aiogram.types import CallbackQuery, ErrorEvent, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, Message, PreCheckoutQuery
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from ai_clients import ask_ai, ask_ai_photo, configure_ai_dependencies
+from ai_clients import ask_ai, ask_ai_photo, close_ai_clients, configure_ai_dependencies
 from config import (
     AI_PROVIDER_FREE,
     AI_PROVIDER_LUX,
@@ -28,6 +28,7 @@ from config import (
     MAX_PHOTO_PROMPT_LEN,
     MAX_USER_MESSAGE_LEN,
     PLANS,
+    POLLING_TASKS_CONCURRENCY_LIMIT,
     REFERRAL_DAILY_BONUS,
     SUPPORT_USERNAME,
     TIKTOK_PROMO_BONUS_REQUESTS,
@@ -52,6 +53,18 @@ logger = logging.getLogger(__name__)
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 ai_user_rate_lock = asyncio.Lock()
+
+
+@dp.error()
+async def global_error_handler(event: ErrorEvent) -> bool:
+    exc = event.exception
+    logger.error("Unhandled aiogram update error: %s", exc, exc_info=(type(exc), exc, exc.__traceback__))
+    return True
+
+
+@dp.shutdown()
+async def shutdown_ai_clients() -> None:
+    await close_ai_clients()
 
 DB_SCHEMA_STATEMENTS = (
     """
@@ -1215,7 +1228,7 @@ async def main() -> None:
     configure_ai_dependencies(get_history)
     await init_db()
     print(f"Lux GPT bot started with free={AI_PROVIDER_FREE}, lux={AI_PROVIDER_LUX}")
-    await dp.start_polling(bot)
+    await dp.start_polling(bot, tasks_concurrency_limit=POLLING_TASKS_CONCURRENCY_LIMIT)
 
 
 if __name__ == "__main__":

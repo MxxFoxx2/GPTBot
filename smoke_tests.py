@@ -4,6 +4,8 @@ from types import SimpleNamespace
 import asyncio
 import importlib
 import json
+import os
+import re
 import tempfile
 
 import aiosqlite
@@ -298,6 +300,34 @@ class SearchPipelineSmokeTests(unittest.TestCase):
             search_mode="normal",
             results=[{"title": "Search result", "url": "https://example.com/a", "snippet": ""}],
             search_plan=SearchPlan("single_query", ["query"]),
+        )
+
+        rendered = web_search.render_validated_answer_draft(draft, augmentation)
+
+        self.assertEqual(rendered, web_search.weak_negative_claim_text())
+
+    def test_answer_draft_negative_claim_after_failed_exact_lookup_is_softened(self) -> None:
+        draft = web_search.AnswerDraft(
+            final_text="ExamplePackage does not exist.",
+            factual_items=[],
+            negative_claims=["ExamplePackage does not exist."],
+            uncertain_claims=[],
+            used_source_titles=[],
+        )
+        augmentation = WebSearchAugmentation(
+            text="",
+            search_mode="normal",
+            results=[],
+            search_plan=SearchPlan(
+                "single_query",
+                ["query"],
+                verified_candidates=[
+                    web_search.CandidateVerification(
+                        candidate_name="ExamplePackage",
+                        caveats="No trusted source confirmed this candidate during targeted lookup.",
+                    )
+                ],
+            ),
         )
 
         rendered = web_search.render_validated_answer_draft(draft, augmentation)
@@ -668,11 +698,244 @@ class SearchPipelineSmokeTests(unittest.TestCase):
             self.assertEqual(plan.profile_name, "minecraft_mods")
             self.assertGreaterEqual(len(plan.queries), 2)
             self.assertIn("minecraft technology mods forge 1.20.1", plan.queries)
+            self.assertTrue(plan.allow_unofficial_sources)
+            self.assertEqual(plan.include_domains, [])
             self.assertGreaterEqual(plan.candidate_pool_target, 40)
             self.assertGreaterEqual(len(results), 20)
-            self.assertTrue(all(call[2].get("include_domains") for call in calls))
+            self.assertTrue(all(not call[2].get("include_domains") for call in calls))
         finally:
             web_search.provider_web_search = original
+
+    def test_minecraft_addon_query_broadens_sources_without_explicit_unofficial(self) -> None:
+        query = "Подбери мне 20 модов майнкрафт и по 5 аддонов к ним"
+        cleaned = web_search.clean_search_query(query)
+        plan = web_search.build_search_plan(cleaned)
+
+        self.assertEqual(web_search.requested_recommendation_count(cleaned), 20)
+        self.assertEqual(plan.profile_name, "minecraft_mods")
+        self.assertTrue(plan.allow_unofficial_sources)
+        self.assertEqual(plan.include_domains, [])
+        self.assertIn("minecraft unofficial community mods addons", plan.queries)
+
+    def test_requested_addons_per_mod_uses_user_count_with_cap(self) -> None:
+        self.assertEqual(
+            web_search.requested_addons_per_mod("Подбери 20 модов майнкрафт и по 8 аддонов к ним"),
+            8,
+        )
+        self.assertEqual(
+            web_search.requested_addons_per_mod("Подбери 6 IDE и по 3 расширения к каждой"),
+            3,
+        )
+        self.assertEqual(
+            web_search.requested_addons_per_mod("Recommend 5 SaaS tools with 4 integrations each"),
+            4,
+        )
+        self.assertEqual(
+            web_search.requested_addons_per_mod("Find 20 Minecraft mods with 7 addons each"),
+            7,
+        )
+        self.assertEqual(
+            web_search.requested_addons_per_mod("Подбери моды майнкрафт с аддонами"),
+            web_search.DEFAULT_ADDONS_PER_MOD,
+        )
+        self.assertEqual(
+            web_search.requested_addons_per_mod("Подбери 20 модов майнкрафт и по 25 аддонов к ним"),
+            web_search.MAX_ADDONS_PER_MOD,
+        )
+
+    def test_minecraft_addon_expansion_uses_requested_addon_count(self) -> None:
+        query = "Подбери мне 20 модов майнкрафт и по 8 аддонов к ним"
+        plan = SearchPlan("minecraft_mods", [query], allow_unofficial_sources=True, candidate_pool_target=40)
+        results = [{"title": "Create - Modrinth", "url": "https://modrinth.com/mod/create", "snippet": ""}]
+        seen_limits: list[int] = []
+        original_search_request = web_search.modrinth_search_request
+        try:
+            def fake(_search_text: str, limit: int, **_kwargs: object) -> list[dict[str, str]]:
+                seen_limits.append(limit)
+                return [
+                    {
+                        "title": f"Create Addon {index} - Modrinth",
+                        "url": f"https://modrinth.com/mod/create-addon-{index}",
+                        "snippet": "",
+                    }
+                    for index in range(1, limit + 1)
+                ]
+
+            web_search.modrinth_search_request = fake
+            expanded = web_search.add_minecraft_addon_results(query, plan, results)
+
+            self.assertEqual(seen_limits, [8])
+            self.assertEqual(len(expanded), 9)
+            self.assertEqual(expanded[0]["title"], "Create - Modrinth")
+            self.assertEqual(expanded[-1]["title"], "Create Addon 8 - Modrinth")
+        finally:
+            web_search.modrinth_search_request = original_search_request
+
+    def test_related_item_expansion_works_outside_minecraft(self) -> None:
+        query = "Подбери 6 IDE и по 3 расширения к каждой"
+        plan = SearchPlan("software_tools", [query], candidate_pool_target=24)
+        results = [
+            {"title": "VS Code - Official", "url": "https://code.visualstudio.com/", "snippet": ""},
+            {"title": "JetBrains IDEs - Official", "url": "https://www.jetbrains.com/ides/", "snippet": ""},
+        ]
+        calls: list[tuple[str, int]] = []
+        original_provider = web_search.provider_web_search
+        try:
+            def fake(search_query: str, limit: int, **_kwargs: object) -> list[dict[str, str]]:
+                calls.append((search_query, limit))
+                base = search_query.replace(" extensions", "")
+                return [
+                    {
+                        "title": f"{base} Extension {index}",
+                        "url": f"https://example.com/{base.lower().replace(' ', '-')}/extension-{index}",
+                        "snippet": "",
+                    }
+                    for index in range(1, limit + 1)
+                ]
+
+            web_search.provider_web_search = fake
+            expanded = web_search.add_related_item_results(query, plan, results)
+
+            self.assertEqual(calls, [("VS Code extensions", 3), ("JetBrains IDEs extensions", 3)])
+            self.assertEqual(expanded[0]["title"], "VS Code - Official")
+            self.assertEqual(expanded[1]["title"], "VS Code Extension 1")
+            self.assertEqual(expanded[4]["title"], "JetBrains IDEs - Official")
+            self.assertEqual(expanded[5]["title"], "JetBrains IDEs Extension 1")
+        finally:
+            web_search.provider_web_search = original_provider
+
+    def test_minecraft_addon_query_outputs_concrete_mods(self) -> None:
+        query = "Подбери мне 20 модов майнкрафт и по 5 аддонов к ним"
+        concrete_tree = {
+            "Create - Modrinth": [
+                ("Create: Steam 'n' Rails - Modrinth", "https://modrinth.com/mod/create-steam-n-rails"),
+                ("Create Crafts & Additions - CurseForge", "https://www.curseforge.com/minecraft/mc-mods/createaddition"),
+                ("Create: Connected - GitHub", "https://github.com/Creators-of-Create/CreateConnected"),
+                ("Create: Broken Bad - GitHub", "https://github.com/furti/CreateBrokenBad"),
+                ("Create: Structures - GitHub", "https://github.com/Creators-of-Create/Create-Structures"),
+            ],
+            "Mekanism - Modrinth": [
+                ("Applied Mekanistics - Modrinth", "https://modrinth.com/mod/applied-mekanistics"),
+                ("Mekanism Generators - Modrinth", "https://modrinth.com/mod/mekanism-generators"),
+                ("Mekanism Tools - Modrinth", "https://modrinth.com/mod/mekanism-tools"),
+                ("Mekanism Additions - Modrinth", "https://modrinth.com/mod/mekanism-additions"),
+                ("Mekanism Covers - GitHub", "https://github.com/example/mekanism-covers"),
+            ],
+            "Applied Energistics 2 - Modrinth": [
+                ("MEGA Cells - Modrinth", "https://modrinth.com/mod/mega-cells"),
+                ("AE2 Things - Modrinth", "https://modrinth.com/mod/ae2-things"),
+                ("Applied Mekanistics - Modrinth", "https://modrinth.com/mod/applied-mekanistics"),
+                ("ExtendedAE - Modrinth", "https://modrinth.com/mod/extendedae"),
+                ("AEInfinityBooster - CurseForge", "https://www.curseforge.com/minecraft/mc-mods/aeinfinitybooster"),
+            ],
+            "Farmer's Delight - Modrinth": [
+                ("Delightful - Modrinth", "https://modrinth.com/mod/delightful"),
+                ("Farmer's Respite - Modrinth", "https://modrinth.com/mod/farmers-respite"),
+                ("Ender's Delight - Modrinth", "https://modrinth.com/mod/enders-delight"),
+                ("Nether's Delight - Modrinth", "https://modrinth.com/mod/nethers-delight"),
+                ("Ocean's Delight - Modrinth", "https://modrinth.com/mod/oceans-delight"),
+            ],
+        }
+        concrete_results = [
+            (mod_title, f"https://modrinth.com/mod/{mod_title.split(' - ', 1)[0].lower().replace(' ', '-')}")
+            for mod_title in concrete_tree
+        ]
+        for addons in concrete_tree.values():
+            concrete_results.extend(addons)
+
+        original_provider = web_search.provider_web_search
+        original_modrinth = web_search.modrinth_api_search
+        try:
+            web_search.modrinth_api_search = lambda *_args, **_kwargs: []
+            web_search.provider_web_search = lambda *_args, **_kwargs: [
+                {"title": title, "url": url, "snippet": "Concrete test fixture"}
+                for title, url in concrete_results
+            ]
+
+            results, plan = web_search.web_search_with_plan(query)
+
+            titles = [item["title"] for item in results]
+            print("\nConcrete Minecraft mod/addon tree:")
+            for mod_title, addons in concrete_tree.items():
+                print(mod_title)
+                for addon_title, _url in addons:
+                    print(f"  - {addon_title}")
+
+            self.assertTrue(plan.allow_unofficial_sources)
+            self.assertGreaterEqual(len(results), 20)
+            self.assertIn("Create - Modrinth", titles)
+            self.assertIn("Mekanism - Modrinth", titles)
+            self.assertIn("Create: Connected - GitHub", titles)
+        finally:
+            web_search.provider_web_search = original_provider
+            web_search.modrinth_api_search = original_modrinth
+
+    @unittest.skipUnless(os.getenv("RUN_LIVE_SEARCH_TESTS") == "1", "set RUN_LIVE_SEARCH_TESTS=1 to run live search")
+    def test_live_minecraft_addon_search_outputs_tree(self) -> None:
+        query = "Подбери мне 20 модов майнкрафт и по 5 аддонов к ним"
+        results, plan = web_search.web_search_with_plan(query)
+        preferred_bases = ("Create", "Mekanism", "Applied Energistics 2", "Farmer's Delight", "Immersive Engineering")
+        found_titles = [item["title"] for item in results]
+        bases = [
+            base
+            for base in preferred_bases
+            if any(base.lower() in title.lower() for title in found_titles)
+        ][:4]
+
+        print("\nLive Minecraft mod/addon tree:")
+        print(f"Search profile: {plan.profile_name}")
+        print(f"Allow unofficial sources: {plan.allow_unofficial_sources}")
+        print(f"Live base results: {len(results)}")
+        addon_count = 0
+        for base in bases:
+            addons = web_search.modrinth_search_request(f"{base} addon", 5, index="relevance")
+            print(base)
+            for addon in addons:
+                print(f"  - {addon['title']} ({addon['url']})")
+                addon_count += 1
+
+        self.assertEqual(plan.profile_name, "minecraft_mods")
+        self.assertTrue(plan.allow_unofficial_sources)
+        self.assertGreaterEqual(len(results), 20)
+        self.assertGreaterEqual(len(bases), 3)
+        self.assertGreaterEqual(addon_count, 15)
+
+    def test_minecraft_query_allows_unofficial_sources_when_requested(self) -> None:
+        query = "Подбери мне 20 модов майнкрафт и по 5 аддонов к ним (учитывая неофициальные)"
+        cleaned = web_search.clean_search_query(query)
+        plan = web_search.build_search_plan(cleaned)
+
+        self.assertEqual(web_search.requested_recommendation_count(cleaned), 20)
+        self.assertEqual(plan.profile_name, "minecraft_mods")
+        self.assertTrue(plan.allow_unofficial_sources)
+        self.assertEqual(plan.include_domains, [])
+        self.assertFalse(any(re.search(r"\bofficial\b", item.lower()) for item in plan.queries))
+
+        calls = []
+        original_provider = web_search.provider_web_search
+        original_modrinth = web_search.modrinth_api_search
+        try:
+            web_search.modrinth_api_search = lambda *_args, **_kwargs: []
+
+            def fake(search_query: str, limit: int, **kwargs: object) -> list[dict[str, str]]:
+                calls.append((search_query, limit, kwargs))
+                return [
+                    {
+                        "title": "Community Addon - GitHub",
+                        "url": "https://github.com/example/community-addon",
+                        "snippet": search_query,
+                    }
+                ]
+
+            web_search.provider_web_search = fake
+            results, plan = web_search.web_search_with_plan(cleaned)
+
+            self.assertEqual(plan.include_domains, [])
+            self.assertTrue(all(not call[2].get("include_domains") for call in calls))
+            self.assertIn("Community Addon - GitHub", [item["title"] for item in results])
+        finally:
+            web_search.provider_web_search = original_provider
+            web_search.modrinth_api_search = original_modrinth
 
     def test_minecraft_recall_verifies_missing_mekanism(self) -> None:
         query = "popular minecraft technology mods forge 1.20.1 20 mods"
@@ -716,6 +979,51 @@ class SearchPipelineSmokeTests(unittest.TestCase):
             web_search.modrinth_api_search = original_modrinth
             web_search.modrinth_candidate_search = original_candidate
             web_search.latest_modrinth_version = original_latest
+
+    def test_minecraft_recall_promotes_popular_core_mods_first(self) -> None:
+        query = "Подбери мне 20 модов майнкрафт и по 5 аддонов к ним"
+        original_provider = web_search.provider_web_search
+        original_modrinth = web_search.modrinth_api_search
+        original_candidate = web_search.modrinth_candidate_search
+        original_search_request = web_search.modrinth_search_request
+        try:
+            web_search.modrinth_api_search = lambda *_args, **_kwargs: [
+                {
+                    "title": "Library Helper - Modrinth",
+                    "url": "https://modrinth.com/mod/library-helper",
+                    "snippet": "Popular library but not a requested base mod.",
+                }
+            ]
+            web_search.provider_web_search = lambda *_args, **_kwargs: []
+            web_search.modrinth_candidate_search = lambda candidate, _constraints, _limit=5: [
+                {
+                    "title": f"{candidate} - Modrinth",
+                    "url": f"https://modrinth.com/mod/{candidate.lower().replace(' ', '-')}",
+                    "snippet": "Confirmed popular core mod.",
+                    "domain": "modrinth.com",
+                }
+            ] if candidate in {"Mekanism", "Create", "Applied Energistics 2"} else []
+            web_search.modrinth_search_request = lambda search_text, *_args, **_kwargs: [
+                {
+                    "title": f"{search_text.split(' addon', 1)[0]} Addon - Modrinth",
+                    "url": f"https://modrinth.com/mod/{search_text.split(' addon', 1)[0].lower().replace(' ', '-')}-addon",
+                    "snippet": "Confirmed addon.",
+                    "domain": "modrinth.com",
+                }
+            ]
+
+            results, _plan = web_search.web_search_with_plan(query)
+            titles = [item["title"] for item in results]
+
+            self.assertEqual(titles[:2], ["Mekanism - Modrinth", "Mekanism Addon - Modrinth"])
+            self.assertLess(titles.index("Create - Modrinth"), titles.index("Library Helper - Modrinth"))
+            self.assertIn("Create Addon - Modrinth", titles)
+            self.assertIn("Library Helper - Modrinth", titles)
+        finally:
+            web_search.provider_web_search = original_provider
+            web_search.modrinth_api_search = original_modrinth
+            web_search.modrinth_candidate_search = original_candidate
+            web_search.modrinth_search_request = original_search_request
 
     def test_java_recall_verifies_missing_guava(self) -> None:
         calls: list[str] = []
@@ -925,6 +1233,50 @@ class SearchPipelineSmokeTests(unittest.TestCase):
             self.assertEqual(results[0]["title"], "Tavily")
             tavily.assert_called_once()
             brave.assert_not_called()
+            duckduckgo.assert_not_called()
+        finally:
+            web_search.TAVILY_API_KEY = original_tavily_key
+            web_search.BRAVE_SEARCH_API_KEY = original_brave_key
+
+    def test_provider_empty_result_falls_back_to_next_provider(self) -> None:
+        original_tavily_key = web_search.TAVILY_API_KEY
+        original_brave_key = web_search.BRAVE_SEARCH_API_KEY
+        try:
+            web_search.TAVILY_API_KEY = "tavily"
+            web_search.BRAVE_SEARCH_API_KEY = "brave"
+            with patch("web_search.tavily_web_search", return_value=[]) as tavily:
+                with patch(
+                    "web_search.brave_web_search",
+                    return_value=[{"title": "Brave", "url": "https://example.com/brave", "snippet": ""}],
+                ) as brave:
+                    with patch("web_search.duckduckgo_web_search") as duckduckgo:
+                        results = web_search.provider_web_search("empty fallback test", 3)
+
+            self.assertEqual(results[0]["title"], "Brave")
+            tavily.assert_called_once()
+            brave.assert_called_once()
+            duckduckgo.assert_not_called()
+        finally:
+            web_search.TAVILY_API_KEY = original_tavily_key
+            web_search.BRAVE_SEARCH_API_KEY = original_brave_key
+
+    def test_provider_domain_filter_applies_to_fallback_providers(self) -> None:
+        original_tavily_key = web_search.TAVILY_API_KEY
+        original_brave_key = web_search.BRAVE_SEARCH_API_KEY
+        try:
+            web_search.TAVILY_API_KEY = ""
+            web_search.BRAVE_SEARCH_API_KEY = "brave"
+            with patch(
+                "web_search.brave_web_search",
+                return_value=[
+                    {"title": "Wrong", "url": "https://example.com/pkg", "snippet": ""},
+                    {"title": "NPM", "url": "https://www.npmjs.com/package/pkg", "snippet": ""},
+                ],
+            ):
+                with patch("web_search.duckduckgo_web_search") as duckduckgo:
+                    results = web_search.provider_web_search("pkg npm", 3, include_domains=["npmjs.com"])
+
+            self.assertEqual([item["title"] for item in results], ["NPM"])
             duckduckgo.assert_not_called()
         finally:
             web_search.TAVILY_API_KEY = original_tavily_key
