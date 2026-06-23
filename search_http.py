@@ -21,6 +21,14 @@ def is_retryable_http_exception(exc: BaseException) -> bool:
     return False
 
 
+SEARCH_HTTP_RETRY = retry(
+    retry=retry_if_exception(is_retryable_http_exception),
+    stop=stop_after_attempt(2),
+    wait=wait_exponential(multiplier=0.25, max=1.0),
+    reraise=True,
+)
+
+
 def raise_for_retryable_status(response: httpx.Response) -> None:
     status_code = response.status_code
     if status_code in RETRYABLE_HTTP_STATUS_CODES:
@@ -35,67 +43,48 @@ def raise_for_retryable_status(response: httpx.Response) -> None:
         )
 
 
-@retry(
-    retry=retry_if_exception(is_retryable_http_exception),
-    stop=stop_after_attempt(2),
-    wait=wait_exponential(multiplier=0.25, max=1.0),
-    reraise=True,
-)
+@SEARCH_HTTP_RETRY
+def _request(method: str, url: str, **kwargs: Any) -> httpx.Response:
+    try:
+        with httpx.Client(timeout=WEB_SEARCH_TIMEOUT_SEC, follow_redirects=True) as client:
+            request = getattr(client, method.lower())
+            response = request(url, **kwargs)
+            raise_for_retryable_status(response)
+            return response
+    except (httpx.TimeoutException, httpx.NetworkError) as exc:
+        raise SearchHTTPError(f"Network error while {method} {url}: {exc}", retryable=True) from exc
+
+
+def _response_json(response: httpx.Response, *, method: str, url: str) -> Any:
+    try:
+        return response.json()
+    except json.JSONDecodeError as exc:
+        raise SearchHTTPError(f"Invalid JSON while {method} {url}: {exc}", retryable=False) from exc
+
+
 def http_get_json(
     url: str,
     *,
     params: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
 ) -> Any:
-    try:
-        with httpx.Client(timeout=WEB_SEARCH_TIMEOUT_SEC, follow_redirects=True) as client:
-            response = client.get(url, params=params, headers=headers)
-            raise_for_retryable_status(response)
-            return response.json()
-    except (httpx.TimeoutException, httpx.NetworkError) as exc:
-        raise SearchHTTPError(f"Network error while GET {url}: {exc}", retryable=True) from exc
-    except json.JSONDecodeError as exc:
-        raise SearchHTTPError(f"Invalid JSON while GET {url}: {exc}", retryable=False) from exc
+    response = _request("GET", url, params=params, headers=headers)
+    return _response_json(response, method="GET", url=url)
 
 
-@retry(
-    retry=retry_if_exception(is_retryable_http_exception),
-    stop=stop_after_attempt(2),
-    wait=wait_exponential(multiplier=0.25, max=1.0),
-    reraise=True,
-)
 def http_post_json(
     url: str,
     *,
     json_body: dict[str, Any],
     headers: dict[str, str] | None = None,
 ) -> Any:
-    try:
-        with httpx.Client(timeout=WEB_SEARCH_TIMEOUT_SEC, follow_redirects=True) as client:
-            response = client.post(url, json=json_body, headers=headers)
-            raise_for_retryable_status(response)
-            return response.json()
-    except (httpx.TimeoutException, httpx.NetworkError) as exc:
-        raise SearchHTTPError(f"Network error while POST {url}: {exc}", retryable=True) from exc
-    except json.JSONDecodeError as exc:
-        raise SearchHTTPError(f"Invalid JSON while POST {url}: {exc}", retryable=False) from exc
+    response = _request("POST", url, json=json_body, headers=headers)
+    return _response_json(response, method="POST", url=url)
 
 
-@retry(
-    retry=retry_if_exception(is_retryable_http_exception),
-    stop=stop_after_attempt(2),
-    wait=wait_exponential(multiplier=0.25, max=1.0),
-    reraise=True,
-)
 def http_get_text(
     url: str,
     *,
     headers: dict[str, str] | None = None,
 ) -> str:
-    try:
-        with httpx.Client(timeout=WEB_SEARCH_TIMEOUT_SEC, follow_redirects=True) as client:
-            response = client.get(url, headers=headers)
-            raise_for_retryable_status(response)
-            return response.text
-    except (httpx.TimeoutException, httpx.NetworkError) as exc:
-        raise SearchHTTPError(f"Network error while GET {url}: {exc}", retryable=True) from exc
+    return _request("GET", url, headers=headers).text

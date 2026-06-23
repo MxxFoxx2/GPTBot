@@ -671,18 +671,27 @@ async def add_bonus_requests(user_id: int, amount: int) -> bool:
         return cur.rowcount > 0
 
 
+def extended_subscription_until(subscription_until: Optional[str], days: int) -> datetime:
+    current = parse_dt(subscription_until)
+    now = now_local()
+    start = current if current and current > now else now
+    return start + timedelta(days=days)
+
+
+async def set_lux_subscription(db: aiosqlite.Connection, user_id: int, until: datetime) -> None:
+    await db.execute(
+        "UPDATE users SET subscription_until = ?, mode = 'lux' WHERE user_id = ?",
+        (iso(until), user_id),
+    )
+
+
 async def grant_lux_days(user_id: int, days: int) -> Optional[str]:
     user = await get_user(user_id)
     if not user:
         return None
-    current = parse_dt(user["subscription_until"])
-    start = current if current and current > now_local() else now_local()
-    until = start + timedelta(days=days)
+    until = extended_subscription_until(user["subscription_until"], days)
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "UPDATE users SET subscription_until = ?, mode = 'lux' WHERE user_id = ?",
-            (iso(until), user_id),
-        )
+        await set_lux_subscription(db, user_id, until)
         await db.commit()
     return iso(until)
 
@@ -697,14 +706,10 @@ async def all_user_ids() -> list[int]:
 async def add_subscription(user_id: int, plan_key: str, charge_id: str, payload: str) -> None:
     plan = PLANS[plan_key]
     user = await get_user(user_id)
-    current = parse_dt(user["subscription_until"]) if user else None
-    start = current if current and current > now_local() else now_local()
-    until = start + timedelta(days=int(plan["days"]))
+    subscription_until = user["subscription_until"] if user else None
+    until = extended_subscription_until(subscription_until, int(plan["days"]))
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "UPDATE users SET subscription_until = ?, mode = 'lux' WHERE user_id = ?",
-            (iso(until), user_id),
-        )
+        await set_lux_subscription(db, user_id, until)
         await db.execute(
             "INSERT INTO payments (user_id, plan_key, charge_id, payload, created_at) VALUES (?, ?, ?, ?, ?)",
             (user_id, plan_key, charge_id, payload, iso(now_local())),
