@@ -702,7 +702,8 @@ class SearchPipelineSmokeTests(unittest.TestCase):
             self.assertEqual(plan.include_domains, [])
             self.assertGreaterEqual(plan.candidate_pool_target, 40)
             self.assertGreaterEqual(len(results), 20)
-            self.assertTrue(all(not call[2].get("include_domains") for call in calls))
+            broad_calls = [call for call in calls if "site:curseforge.com/minecraft/mc-mods" not in call[0]]
+            self.assertTrue(all(not call[2].get("include_domains") for call in broad_calls))
         finally:
             web_search.provider_web_search = original
 
@@ -749,6 +750,7 @@ class SearchPipelineSmokeTests(unittest.TestCase):
         results = [{"title": "Create - Modrinth", "url": "https://modrinth.com/mod/create", "snippet": ""}]
         seen_limits: list[int] = []
         original_search_request = web_search.modrinth_search_request
+        original_provider = web_search.provider_web_search
         try:
             def fake(_search_text: str, limit: int, **_kwargs: object) -> list[dict[str, str]]:
                 seen_limits.append(limit)
@@ -762,6 +764,7 @@ class SearchPipelineSmokeTests(unittest.TestCase):
                 ]
 
             web_search.modrinth_search_request = fake
+            web_search.provider_web_search = lambda *_args, **_kwargs: []
             expanded = web_search.add_minecraft_addon_results(query, plan, results)
 
             self.assertEqual(seen_limits, [8])
@@ -770,6 +773,40 @@ class SearchPipelineSmokeTests(unittest.TestCase):
             self.assertEqual(expanded[-1]["title"], "Create Addon 8 - Modrinth")
         finally:
             web_search.modrinth_search_request = original_search_request
+            web_search.provider_web_search = original_provider
+
+    def test_minecraft_addon_expansion_searches_curseforge_too(self) -> None:
+        query = "Подбери мне 20 модов майнкрафт и по 3 аддона к ним"
+        plan = SearchPlan("minecraft_mods", [query], allow_unofficial_sources=True, candidate_pool_target=40)
+        results = [{"title": "Create - Modrinth", "url": "https://modrinth.com/mod/create", "snippet": ""}]
+        provider_calls: list[tuple[str, list[str] | None]] = []
+        original_search_request = web_search.modrinth_search_request
+        original_provider = web_search.provider_web_search
+        try:
+            web_search.modrinth_search_request = lambda *_args, **_kwargs: [
+                {"title": "Create: New Age - Modrinth", "url": "https://modrinth.com/mod/create-new-age", "snippet": ""}
+            ]
+
+            def fake_provider(search_query: str, _limit: int, **kwargs: object) -> list[dict[str, str]]:
+                provider_calls.append((search_query, kwargs.get("include_domains")))
+                return [
+                    {
+                        "title": "Create Crafts & Additions - CurseForge",
+                        "url": "https://www.curseforge.com/minecraft/mc-mods/createaddition",
+                        "snippet": "",
+                    }
+                ]
+
+            web_search.provider_web_search = fake_provider
+            expanded = web_search.add_minecraft_addon_results(query, plan, results)
+            titles = [item["title"] for item in expanded]
+
+            self.assertEqual(provider_calls, [("Create addon site:curseforge.com/minecraft/mc-mods", ["curseforge.com"])])
+            self.assertIn("Create: New Age - Modrinth", titles)
+            self.assertIn("Create Crafts & Additions - CurseForge", titles)
+        finally:
+            web_search.modrinth_search_request = original_search_request
+            web_search.provider_web_search = original_provider
 
     def test_related_item_expansion_works_outside_minecraft(self) -> None:
         query = "Подбери 6 IDE и по 3 расширения к каждой"
@@ -931,7 +968,8 @@ class SearchPipelineSmokeTests(unittest.TestCase):
             results, plan = web_search.web_search_with_plan(cleaned)
 
             self.assertEqual(plan.include_domains, [])
-            self.assertTrue(all(not call[2].get("include_domains") for call in calls))
+            broad_calls = [call for call in calls if "site:curseforge.com/minecraft/mc-mods" not in call[0]]
+            self.assertTrue(all(not call[2].get("include_domains") for call in broad_calls))
             self.assertIn("Community Addon - GitHub", [item["title"] for item in results])
         finally:
             web_search.provider_web_search = original_provider

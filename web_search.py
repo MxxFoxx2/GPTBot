@@ -1823,10 +1823,16 @@ def add_minecraft_addon_results(
     if not addon_bases:
         return results
 
-    addons_by_base: dict[str, list[dict[str, str]]] = {
-        base: modrinth_search_request(f"{base} addon", addons_per_base, index="relevance")
-        for base in addon_bases
-    }
+    addons_by_base: dict[str, list[dict[str, str]]] = {}
+    for base in addon_bases:
+        modrinth_addons = modrinth_search_request(f"{base} addon", addons_per_base, index="relevance")
+        curseforge_addons = provider_web_search(
+            f"{base} addon site:curseforge.com/minecraft/mc-mods",
+            addons_per_base,
+            search_depth=TAVILY_SEARCH_DEPTH,
+            include_domains=["curseforge.com"],
+        )
+        addons_by_base[base] = unique_search_results([*modrinth_addons, *curseforge_addons], addons_per_base)
     expanded: list[dict[str, str]] = []
     inserted_bases: set[str] = set()
     for result in results:
