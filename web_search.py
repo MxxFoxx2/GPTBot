@@ -1,0 +1,2320 @@
+import asyncio
+from dataclasses import dataclass, field
+import json
+import logging
+import re
+import urllib.parse
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from config import (
+    BRAVE_SEARCH_API_KEY,
+    BRAVE_SEARCH_URL,
+    FACT_LOCK_REQUIRE_ALLOWED_ENTITY,
+    FACT_LOCK_REMOVE_META_REASONING,
+    JINA_FREE_READ_RESULTS,
+    JINA_LUX_READ_RESULTS,
+    JINA_READER_ENABLED,
+    JINA_READER_MAX_CHARS,
+    JINA_READER_URL,
+    TAVILY_API_KEY,
+    TAVILY_ADVANCED_CHUNKS_PER_SOURCE,
+    TAVILY_INCLUDE_ANSWER,
+    TAVILY_INCLUDE_RAW_CONTENT,
+    TAVILY_RECOMMENDATION_SEARCH_DEPTH,
+    TAVILY_SEARCH_URL,
+    TAVILY_SEARCH_DEPTH,
+    WEB_SEARCH_ENABLED,
+    WEB_SEARCH_MAX_RESULTS,
+    WEB_SEARCH_MODE,
+    WEB_SEARCH_RECOMMENDATION_EXTRA_QUERIES,
+    WEB_SEARCH_RECOMMENDATION_RESULTS,
+    WEB_SEARCH_TIMEOUT_SEC,
+)
+from search_http import SearchHTTPError, http_get_json, http_get_text, http_post_json
+from utils import bot_public_username, now_local
+
+logger = logging.getLogger(__name__)
+
+
+# HTTP helpers / exceptions
+
+MODRINTH_SEARCH_URL = "https://api.modrinth.com/v2/search"
+MODRINTH_PROJECT_URL = "https://api.modrinth.com/v2/project"
+
+
+class SearchProviderError(Exception):
+    pass
+
+
+def default_http_headers(purpose: str = "search") -> dict[str, str]:
+    return {"User-Agent": f"{bot_public_username()} {purpose}"}
+
+
+# Safety, classification, and extraction markers
+
+META_REASONING_PATTERNS = (
+    "в современном моддинге",
+    "обычно",
+    "чаще всего",
+    "как правило",
+    "индустр",
+    "экосистем",
+    "рынок",
+    "тенденц",
+    "концепц",
+    "понятие",
+    "сообществ",
+    "community",
+    "ecosystem",
+    "industry",
+    "market",
+    "trend",
+    "usually",
+    "often",
+    "in general",
+)
+
+INTERNAL_LABEL_PATTERNS = (
+    "fact-locked",
+    "allowed entities",
+    "allowed_entities",
+    "selector mode",
+    "allow-list",
+    "allowlist",
+    "validated graph",
+    "verified graph",
+    "validation",
+)
+
+NO_CONFIRMATION_PATTERNS = (
+    "не нашёл",
+    "не нашел",
+    "нет подтвержд",
+    "отсутствует информац",
+    "не удалось подтверд",
+    "не смог подтверд",
+    "недостаточно подтвержд",
+    "no confirmed",
+    "no verification",
+    "could not verify",
+    "not enough verified",
+)
+
+GENERIC_ENTITY_NAMES = {
+    "minecraft",
+    "mods",
+    "mod",
+    "mc mods",
+    "mc-mods",
+    "curseforge",
+    "modrinth",
+    "forge",
+    "fabric",
+    "quilt",
+    "neoforge",
+    "api",
+    "docs",
+    "documentation",
+    "reference",
+    "developer",
+    "developers",
+    "guide",
+    "guides",
+    "manual",
+    "download",
+    "downloads",
+    "projects",
+    "project",
+    "package",
+    "packages",
+    "search",
+    "results",
+    "latest",
+    "stable",
+    "release",
+    "releases",
+    "overview",
+    "pricing",
+    "products",
+    "product",
+    "software",
+    "tools",
+    "tool",
+}
+
+STRICT_SEARCH_MARKERS = (
+    "строго",
+    "только официальные",
+    "только подтверждённые",
+    "только подтвержденные",
+    "exact match",
+    "verified only",
+    "strict",
+    "official only",
+    "confirmed only",
+)
+
+RECOMMENDATION_MARKERS = (
+    "посовет",
+    "порекомендуй",
+    "подбери",
+    "топ",
+    "список",
+    "лучшие",
+    "популярн",
+    "альтернатив",
+    "вариант",
+    "подборк",
+    "моды",
+    "модов",
+    "аддон",
+    "плагины",
+    "библиотек",
+    "программ",
+    "инструмент",
+    "сервис",
+    "сервисы",
+    "систем",
+    "приложен",
+    "товар",
+    "товары",
+    "продукт",
+    "продукты",
+    "пакет",
+    "пакеты",
+    "фреймворк",
+    "recommend",
+    "best",
+    "top",
+    "list",
+    "popular",
+    "tools",
+    "services",
+    "systems",
+    "apps",
+    "applications",
+    "products",
+    "packages",
+    "frameworks",
+    "libraries",
+    "papers",
+    "articles",
+    "studies",
+    "smartphones",
+    "phones",
+    "laptops",
+    "devices",
+    "addons",
+    "plugins",
+    "mods",
+)
+
+CORE_RECALL_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "minecraft_mods": (
+        "Mekanism",
+        "Create",
+        "Applied Energistics 2",
+        "Thermal Series",
+        "Immersive Engineering",
+    ),
+    "java_libraries": (
+        "Guava",
+        "Jackson",
+        "Gson",
+        "JUnit",
+        "Mockito",
+        "SLF4J",
+        "Logback",
+        "Apache Commons",
+        "Spring Framework",
+        "Hibernate",
+    ),
+    "python_http_api": (
+        "requests",
+        "httpx",
+        "aiohttp",
+        "urllib3",
+        "FastAPI",
+        "Flask",
+        "Django REST Framework",
+        "pydantic",
+        "openapi-python-client",
+    ),
+    "js_validation": (
+        "zod",
+        "yup",
+        "joi",
+        "valibot",
+        "ajv",
+        "superstruct",
+    ),
+    "rag_search_tools": (
+        "SearXNG",
+        "Meilisearch",
+        "Typesense",
+        "OpenSearch",
+        "Elasticsearch",
+        "Whoogle",
+        "YaCy",
+    ),
+}
+
+NEGATIVE_CLAIM_MARKERS = (
+    "does not exist",
+    "officially does not exist",
+    "does not support",
+    "no official files",
+    "not released for",
+    "there is no package",
+    "не существует",
+    "официально не существует",
+    "не поддерживает",
+    "версию пропустили",
+    "такого пакета нет",
+    "не выходил",
+    "официальных файлов нет",
+)
+
+CONTRADICTION_MARKERS = (
+    "you are wrong",
+    "wrong",
+    "actually",
+    "check again",
+    "search again",
+    "it exists",
+    "ты ошибся",
+    "неправильно",
+    "вообще-то",
+    "это не так",
+    "проверь еще раз",
+    "проверь ещё раз",
+    "иди в поиск",
+    "ищи",
+    "он существует",
+)
+
+LATEST_VERSION_MARKERS = (
+    "latest version",
+    "last version",
+    "current version",
+    "последняя версия",
+    "ласт версия",
+    "актуальная версия",
+)
+
+DEEP_CONTEXT_EXTRA_MARKERS = (
+    "сравни",
+    "сравнение",
+    "compare",
+    "comparison",
+)
+
+CONTEXT_RESET_MESSAGES = {
+    "привет",
+    "привет!",
+    "здравствуй",
+    "здравствуйте",
+    "добрый день",
+    "добрый вечер",
+    "доброе утро",
+    "хай",
+    "hello",
+    "hi",
+    "hey",
+}
+
+
+# Internal state models
+
+@dataclass
+class DomainProfile:
+    name: str
+    markers: tuple[str, ...]
+    seed_queries: tuple[str, ...]
+    trusted_domains: tuple[str, ...] = ()
+
+
+@dataclass
+class SearchPlan:
+    profile_name: str
+    queries: list[str]
+    include_domains: list[str] = field(default_factory=list)
+    candidate_pool_target: int = 0
+    verified_candidates: list["CandidateVerification"] = field(default_factory=list)
+    latest_versions: list["VersionResolution"] = field(default_factory=list)
+    verification_notes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class WebSearchAugmentation:
+    text: str
+    query: str = ""
+    fact_locked: bool = False
+    search_mode: str = "normal"
+    results: list[dict[str, str]] | None = None
+    allowed_entities: set[str] | None = None
+    search_plan: SearchPlan | None = None
+    early_exit_text: str = ""
+
+
+@dataclass
+class SearchConstraints:
+    profile_name: str
+    raw_query: str
+    requested_count: int = 0
+    game_version: str = ""
+    loader: str = ""
+    language: str = ""
+    package_ecosystem: str = ""
+
+
+@dataclass
+class VersionResolution:
+    entity_name: str
+    requested_game_version: str = ""
+    language_version: str = ""
+    platform: str = ""
+    loader: str = ""
+    package_ecosystem: str = ""
+    latest_matching_version: str = ""
+    release_date: str = ""
+    source_url: str = ""
+    all_matching_versions_sample: list[str] = field(default_factory=list)
+    confidence: str = "low"
+    notes: str = ""
+
+
+@dataclass
+class CandidateVerification:
+    candidate_name: str
+    exists: bool = False
+    supports_constraints: bool = False
+    trusted_source: str = ""
+    source_title: str = ""
+    source_url: str = ""
+    source_snippet: str = ""
+    confidence: str = "low"
+    caveats: str = ""
+    latest_version: VersionResolution | None = None
+
+    @property
+    def include_in_answer(self) -> bool:
+        return self.exists and self.supports_constraints and bool(self.source_url)
+
+
+# External JSON response schemas
+
+class ModrinthSearchHit(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    slug: str | None = None
+    project_id: str | None = None
+    title: str | None = None
+    description: str | None = None
+    downloads: int | float | None = None
+    follows: int | float | None = None
+    date_created: str | None = None
+    score: int | float | str | None = None
+
+
+class ModrinthVersion(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    version_number: str | None = None
+    date_published: str | None = None
+    game_versions: list[str] = Field(default_factory=list)
+    loaders: list[str] = Field(default_factory=list)
+
+
+class NpmPackageMetadata(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    dist_tags: dict[str, str] = Field(default_factory=dict, alias="dist-tags")
+    time: dict[str, str] = Field(default_factory=dict)
+
+
+class PyPIReleaseFile(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    upload_time_iso_8601: str | None = None
+
+
+class PyPIProjectInfo(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    version: str | None = None
+
+
+class PyPIProjectMetadata(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    info: PyPIProjectInfo = Field(default_factory=PyPIProjectInfo)
+    releases: dict[str, list[PyPIReleaseFile]] = Field(default_factory=dict)
+
+
+# Domain profiles and search-planning configuration
+
+DOMAIN_PROFILES: tuple[DomainProfile, ...] = (
+    DomainProfile(
+        name="minecraft_mods",
+        markers=(
+            "minecraft",
+            "майнкрафт",
+            "forge",
+            "fabric",
+            "neoforge",
+            "quilt",
+            "modrinth",
+            "curseforge",
+            "мод",
+            "моды",
+            "модов",
+            "аддон",
+            "плагин",
+            "сборк",
+        ),
+        seed_queries=(
+            "{query}",
+            "{query} site:curseforge.com/minecraft/mc-mods",
+            "{query} site:modrinth.com/mod",
+            "{query} official CurseForge Modrinth",
+            "{query} compatibility version official",
+            "{query} addons extensions official CurseForge Modrinth",
+            "{query} automation machinery energy logistics technology",
+        ),
+        trusted_domains=("curseforge.com", "modrinth.com"),
+    ),
+    DomainProfile(
+        name="api_docs",
+        markers=(
+            "api",
+            "апи",
+            "sdk",
+            "docs",
+            "доки",
+            "документац",
+            "reference",
+            "endpoint",
+            "эндпоинт",
+            "openapi",
+            "swagger",
+            "parameter",
+            "параметр",
+            "integration",
+            "интеграц",
+        ),
+        seed_queries=(
+            "{query}",
+            "{query} official docs",
+            "{query} API reference",
+            "{query} developer documentation",
+            "{query} OpenAPI specification",
+            "{query} SDK GitHub official",
+        ),
+    ),
+    DomainProfile(
+        name="programming_packages",
+        markers=(
+            "python",
+            "javascript",
+            "typescript",
+            "node",
+            "npm",
+            "pypi",
+            "github",
+            "библиотек",
+            "library",
+            "libraries",
+            "framework",
+            "фреймворк",
+            "package",
+            "пакет",
+        ),
+        seed_queries=(
+            "{query}",
+            "{query} official documentation",
+            "{query} GitHub",
+            "{query} PyPI npm package",
+            "{query} compatibility version requirements",
+        ),
+    ),
+    DomainProfile(
+        name="software_tools",
+        markers=(
+            "программ",
+            "софт",
+            "software",
+            "tool",
+            "tools",
+            "app",
+            "apps",
+            "extension",
+            "plugin",
+            "плагин",
+            "приложен",
+            "сервис",
+            "систем",
+            "crm",
+            "расширен",
+            "альтернатив",
+            "search engine",
+            "search engines",
+            "self-hosted",
+            "self hosted",
+            "rag",
+        ),
+        seed_queries=(
+            "{query}",
+            "{query} official website",
+            "{query} documentation",
+            "{query} GitHub",
+            "{query} alternatives comparison official",
+        ),
+    ),
+    DomainProfile(
+        name="retail_products",
+        markers=(
+            "купить",
+            "цена",
+            "стоимость",
+            "price",
+            "product",
+            "products",
+            "товар",
+            "смартфон",
+            "телефон",
+            "ноутбук",
+            "гаджет",
+            "устройств",
+            "модель",
+            "smartphone",
+            "phone",
+            "laptop",
+            "device",
+            "gadget",
+            "характеристик",
+            "specs",
+            "review",
+            "обзор",
+        ),
+        seed_queries=(
+            "{query}",
+            "{query} official specs",
+            "{query} price",
+            "{query} review",
+            "{query} compatibility",
+        ),
+    ),
+    DomainProfile(
+        name="research_papers",
+        markers=(
+            "paper",
+            "papers",
+            "research",
+            "исследован",
+            "статья",
+            "публикац",
+            "arxiv",
+            "doi",
+            "scholar",
+        ),
+        seed_queries=(
+            "{query}",
+            "{query} arXiv",
+            "{query} DOI",
+            "{query} official paper PDF",
+            "{query} Google Scholar",
+        ),
+    ),
+)
+
+DEFAULT_PROFILE = DomainProfile(
+    name="general_verified_entities",
+    markers=(),
+    seed_queries=(
+        "{query}",
+        "{query} official",
+        "{query} documentation",
+        "{query} source",
+        "{query} compatibility version",
+    ),
+)
+
+
+# Dialogue routing and query classification
+
+def row_text(row: Any) -> str:
+    try:
+        return str(row["content"])
+    except (KeyError, TypeError):
+        return str(getattr(row, "content", ""))
+
+
+def row_role(row: Any) -> str:
+    try:
+        return str(row["role"])
+    except (KeyError, TypeError):
+        return str(getattr(row, "role", ""))
+
+
+def normalized_user_text(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip().lower()).strip(" .,!?\t\r\n")
+
+
+def is_context_reset_message(text: str) -> bool:
+    normalized = normalized_user_text(text)
+    return normalized in CONTEXT_RESET_MESSAGES
+
+
+def should_use_web_search(text: str) -> bool:
+    if not WEB_SEARCH_ENABLED:
+        return False
+    if is_context_reset_message(text):
+        return False
+    normalized = text.strip().lower()
+    if not normalized:
+        return False
+    if normalized.startswith(("/search ", "/s ", "поиск ", "найди ", "поищи ", "загугли ")):
+        return True
+    if normalized.startswith("/"):
+        return False
+    if WEB_SEARCH_MODE in {"always", "all", "force"}:
+        return True
+    if WEB_SEARCH_MODE in {"off", "disabled", "manual"}:
+        return False
+    if looks_like_recommendation_search(normalized):
+        return True
+    current_markers = (
+        "сегодня",
+        "сейчас",
+        "актуальн",
+        "свеж",
+        "последн",
+        "новост",
+        "2025",
+        "2026",
+        "latest",
+        "today",
+        "now",
+        "news",
+        "current",
+        "recent",
+    )
+    factual_markers = (
+        "minecraft",
+        "майнкрафт",
+        "forge",
+        "fabric",
+        "modrinth",
+        "curseforge",
+        "мод",
+        "моды",
+        "модов",
+        "модификац",
+        "плагин",
+        "плагины",
+        "сборк",
+        "api",
+        "апи",
+        "sdk",
+        "документац",
+        "доки",
+        "docs",
+        "reference",
+        "endpoint",
+        "эндпоинт",
+        "метод api",
+        "openapi",
+        "swagger",
+        "библиотек",
+        "фреймворк",
+        "framework",
+        "цена",
+        "стоимость",
+        "курс",
+        "погода",
+        "расписание",
+        "адрес",
+        "телефон",
+        "сайт",
+        "ссылка",
+        "источник",
+        "где купить",
+        "когда выйдет",
+        "кто сейчас",
+        "президент",
+        "ceo",
+        "версия",
+        "обновление",
+        "характеристик",
+        "закон",
+        "правил",
+        "price",
+        "weather",
+        "schedule",
+        "source",
+        "link",
+        "version",
+        "release",
+    )
+    return any(marker in normalized for marker in current_markers + factual_markers)
+
+
+def looks_like_followup(text: str) -> bool:
+    if is_context_reset_message(text):
+        return False
+    normalized = text.strip().lower()
+    words = normalized.split()
+    if len(words) <= 6:
+        return True
+    followup_markers = (
+        "таких",
+        "такого",
+        "такую",
+        "такие",
+        "подобн",
+        "похож",
+        "этих",
+        "этого",
+        "этим",
+        "ещё",
+        "еще",
+        "штук",
+        "штучек",
+        "вариант",
+    )
+    if any(marker in normalized for marker in followup_markers) and any(char.isdigit() for char in normalized):
+        return True
+    prefixes = (
+        "а можно",
+        "можно",
+        "а можешь",
+        "можешь",
+        "а есть",
+        "есть ли",
+        "ещё",
+        "еще",
+        "подбери",
+        "посоветуй",
+        "порекомендуй",
+        "тогда",
+        "а что",
+        "а какие",
+        "какие ещё",
+        "какие еще",
+    )
+    return normalized.startswith(prefixes)
+
+
+def contextual_search_query(text: str, history_rows: list[Any] | None = None) -> str:
+    query = clean_search_query(text)
+    if not query or not history_rows or not looks_like_followup(query):
+        return query
+    previous_user_messages = [
+        row_text(row).strip()
+        for row in history_rows
+        if row_role(row) == "user" and row_text(row).strip()
+    ]
+    if not previous_user_messages:
+        return query
+    context = " ".join(previous_user_messages[-2:])
+    combined = f"{context} {query}".strip()
+    return combined[:500]
+
+
+def looks_like_recommendation_search(query: str) -> bool:
+    normalized = query.lower()
+    return requested_recommendation_count(normalized) > 0 or any(marker in normalized for marker in RECOMMENDATION_MARKERS)
+
+
+def looks_like_deep_context_search(query: str) -> bool:
+    normalized = query.lower()
+    return any(marker in normalized for marker in RECOMMENDATION_MARKERS + DEEP_CONTEXT_EXTRA_MARKERS)
+
+
+def requested_recommendation_count(query: str) -> int:
+    normalized = query.lower()
+    patterns = (
+        r"\b(?:top|best)\s+(\d{1,2})\b",
+        r"\b(\d{1,2})\s+(?:(?:popular|best|top|recommended|recent)\s+)?(?:mods?|addons?|plugins?|tools?|services?|systems?|apps?|applications|products|packages|libraries|items?|papers?|articles?|studies|smartphones?|phones?|laptops?|devices?)\b",
+        r"\b(\d{1,2})\s+(?:(?:popular|best|top|recommended|recent)\s+)?(?:[\w.+#-]+\s+){1,4}(?:mods?|addons?|plugins?|tools?|services?|systems?|apps?|applications|products|packages|libraries|items?|papers?|articles?|studies|smartphones?|phones?|laptops?|devices?)\b",
+        r"\b(\d{1,2})\s+(?:(?:популярн\w*|лучш\w*|топ|свеж\w*|актуальн\w*)\s+)?(?:модов|моды|аддонов|плагинов|инструментов|сервисов|систем|приложений|товаров|продуктов|пакетов|библиотек|вариантов|штук|штучек|статей|публикаций|исследований|смартфонов|телефонов|ноутбуков|устройств|моделей)\b",
+        r"\b(\d{1,2})\s+(?:(?:популярн\w*|лучш\w*|топ|свеж\w*|актуальн\w*)\s+)?(?:[\w.+#-]+\s+){1,4}(?:модов|моды|аддонов|плагинов|инструментов|сервисов|систем|приложений|товаров|продуктов|пакетов|библиотек|вариантов|штук|штучек|статей|публикаций|исследований|смартфонов|телефонов|ноутбуков|устройств|моделей)\b",
+        r"\b(?:штук|штучек|вариантов)\s+(\d{1,2})\b",
+    )
+    counts: list[int] = []
+    for pattern in patterns:
+        counts.extend(int(match) for match in re.findall(pattern, normalized))
+    useful_counts = [count for count in counts if 2 <= count <= 50]
+    return max(useful_counts, default=0)
+
+
+def recommendation_result_limit(query: str) -> int:
+    requested = requested_recommendation_count(query)
+    if requested <= 0:
+        return WEB_SEARCH_RECOMMENDATION_RESULTS
+    return max(WEB_SEARCH_RECOMMENDATION_RESULTS, min(25, requested))
+
+
+def candidate_pool_target(query: str) -> int:
+    requested = requested_recommendation_count(query)
+    if requested <= 0:
+        return max(WEB_SEARCH_RECOMMENDATION_RESULTS, 30)
+    return max(requested * 2, 30)
+
+
+def looks_like_fact_locked_search(query: str) -> bool:
+    normalized = query.lower()
+    return any(marker in normalized for marker in STRICT_SEARCH_MARKERS)
+
+
+def determine_search_mode(query: str) -> str:
+    return "strict" if looks_like_fact_locked_search(query) else "normal"
+
+
+def select_domain_profile(query: str) -> DomainProfile:
+    normalized = query.lower()
+    best_profile = DEFAULT_PROFILE
+    best_score = 0
+    for profile in DOMAIN_PROFILES:
+        score = sum(1 for marker in profile.markers if marker in normalized)
+        if score > best_score:
+            best_profile = profile
+            best_score = score
+    return best_profile
+
+
+def query_constraints(query: str, profile_name: str) -> SearchConstraints:
+    normalized = query.lower()
+    language = ""
+    ecosystem = ""
+    if "python" in normalized or "pypi" in normalized:
+        language = "python"
+        ecosystem = "pypi"
+    elif any(marker in normalized for marker in ("javascript", "typescript", "node", "npm", "js ")):
+        language = "javascript"
+        ecosystem = "npm"
+    elif "java" in normalized:
+        language = "java"
+        ecosystem = "maven"
+    return SearchConstraints(
+        profile_name=profile_name,
+        raw_query=query,
+        requested_count=requested_recommendation_count(query),
+        game_version=minecraft_version(query),
+        loader=minecraft_loader(query),
+        language=language,
+        package_ecosystem=ecosystem,
+    )
+
+
+def recall_bucket_for_query(query: str, profile_name: str) -> str:
+    normalized = query.lower()
+    if profile_name == "minecraft_mods":
+        return "minecraft_mods"
+    if "java" in normalized and any(marker in normalized for marker in ("library", "libraries", "библиотек")):
+        return "java_libraries"
+    if "python" in normalized and any(marker in normalized for marker in ("http", "api", "requests", "client")):
+        return "python_http_api"
+    if any(marker in normalized for marker in ("javascript", "typescript", "node", "npm", "js ")):
+        if any(marker in normalized for marker in ("validation", "validate", "валид")):
+            return "js_validation"
+    if any(marker in normalized for marker in ("rag", "self-hosted", "self hosted")):
+        if any(marker in normalized for marker in ("search", "поисков", "поиск")):
+            return "rag_search_tools"
+    return ""
+
+
+def core_recall_candidates(query: str, profile_name: str) -> tuple[str, ...]:
+    return CORE_RECALL_CANDIDATES.get(recall_bucket_for_query(query, profile_name), ())
+
+
+def is_contradiction_or_correction(query: str) -> bool:
+    normalized = query.lower()
+    return any(marker in normalized for marker in CONTRADICTION_MARKERS)
+
+
+def looks_like_latest_version_lookup(query: str) -> bool:
+    normalized = query.lower()
+    return any(marker in normalized for marker in LATEST_VERSION_MARKERS)
+
+
+def looks_like_negative_claim(answer: str) -> bool:
+    normalized = answer.lower()
+    return any(marker in normalized for marker in NEGATIVE_CLAIM_MARKERS)
+
+
+def minecraft_search_variants(query: str) -> list[str]:
+    normalized = query.lower()
+    if not any(marker in normalized for marker in ("minecraft", "майнкрафт")):
+        return []
+    version_match = re.search(r"\b1\.\d+(?:\.\d+)?\b", normalized)
+    version = version_match.group(0) if version_match else ""
+    loader = next(
+        (item for item in ("forge", "neoforge", "fabric", "quilt") if item in normalized),
+        "",
+    )
+    topic = "technology" if any(marker in normalized for marker in ("технолог", "technology", "tech")) else "popular"
+    suffix = " ".join(part for part in (loader, version) if part)
+    base = f"minecraft {topic} mods {suffix}".strip()
+    variants = [base, f"minecraft tech mods {suffix}".strip()]
+    if any(marker in normalized for marker in ("аддон", "addon", "addons", "extension")):
+        variants.append(f"minecraft {topic} addons {suffix}".strip())
+    return [variant for variant in variants if variant]
+
+
+def programming_search_variants(query: str) -> list[str]:
+    normalized = query.lower()
+    variants: list[str] = []
+    if "java" in normalized and any(marker in normalized for marker in ("library", "libraries", "библиотек")):
+        variants.extend(
+            [
+                "popular Java libraries Maven Central GitHub",
+                "best Java libraries official documentation",
+                "most used Java libraries Maven repository",
+            ]
+        )
+    if "python" in normalized:
+        if any(marker in normalized for marker in ("http", "api", "requests", "client")):
+            variants.extend(
+                [
+                    "popular Python HTTP API libraries PyPI",
+                    "best Python API client libraries requests httpx aiohttp",
+                    "Python HTTP client frameworks PyPI GitHub",
+                ]
+            )
+        else:
+            variants.extend(["popular Python packages PyPI GitHub", "best Python libraries official docs"])
+    if any(marker in normalized for marker in ("javascript", "typescript", "node", "npm", "js ")):
+        if any(marker in normalized for marker in ("validation", "validate", "валид")):
+            variants.extend(
+                [
+                    "popular JavaScript data validation libraries npm",
+                    "best TypeScript validation libraries zod yup joi ajv",
+                    "npm schema validation libraries GitHub",
+                ]
+            )
+        else:
+            variants.extend(["popular JavaScript libraries npm GitHub", "best TypeScript packages npm"])
+    return variants
+
+
+def api_search_variants(query: str) -> list[str]:
+    normalized = query.lower()
+    variants = [
+        f"{query} official SDKs package registry",
+        f"{query} GitHub official SDK",
+        f"{query} client libraries official docs",
+    ]
+    if "stripe" in normalized:
+        variants.extend(
+            [
+                "Stripe official SDKs docs",
+                "Stripe API client libraries GitHub official",
+                "Stripe SDK package npm PyPI Maven Ruby PHP",
+            ]
+        )
+    return variants
+
+
+def software_tool_search_variants(query: str) -> list[str]:
+    normalized = query.lower()
+    if any(marker in normalized for marker in ("rag", "self-hosted", "self hosted")):
+        return [
+            "free self-hosted search engines for RAG official GitHub",
+            "SearXNG Meilisearch Typesense OpenSearch Elasticsearch RAG search official",
+            "self-hosted metasearch engines and search databases for RAG",
+        ]
+    return [f"{query} official website", f"{query} GitHub documentation"]
+
+
+def minecraft_version(query: str) -> str:
+    match = re.search(r"\b1\.\d+(?:\.\d+)?\b", query.lower())
+    return match.group(0) if match else ""
+
+
+def minecraft_loader(query: str) -> str:
+    normalized = query.lower()
+    return next((item for item in ("forge", "neoforge", "fabric", "quilt") if item in normalized), "")
+
+
+def minecraft_topic(query: str) -> str:
+    normalized = query.lower()
+    if any(marker in normalized for marker in ("технолог", "technology", "tech")):
+        return "technology"
+    return ""
+
+
+def profile_search_variants(query: str, profile: DomainProfile) -> list[str]:
+    if profile.name == "minecraft_mods":
+        return minecraft_search_variants(query)
+    if profile.name == "programming_packages":
+        return programming_search_variants(query)
+    if profile.name == "api_docs":
+        return api_search_variants(query)
+    if profile.name == "software_tools":
+        return software_tool_search_variants(query)
+    return []
+
+
+# Search planning
+
+def build_search_plan(query: str) -> SearchPlan:
+    profile = select_domain_profile(query)
+    max_queries = 8 if looks_like_recommendation_search(query) else max(1, 1 + WEB_SEARCH_RECOMMENDATION_EXTRA_QUERIES)
+    raw_queries = [
+        query,
+        *profile_search_variants(query, profile),
+        *[template.format(query=query) for template in profile.seed_queries if template != "{query}"],
+    ]
+    queries: list[str] = []
+    seen: set[str] = set()
+    for item in raw_queries:
+        cleaned = re.sub(r"\s+", " ", item).strip()
+        key = cleaned.lower()
+        if cleaned and key not in seen:
+            queries.append(cleaned)
+            seen.add(key)
+        if len(queries) >= max_queries:
+            break
+    return SearchPlan(
+        profile_name=profile.name,
+        queries=queries or [query],
+        include_domains=list(profile.trusted_domains),
+        candidate_pool_target=candidate_pool_target(query) if looks_like_recommendation_search(query) else WEB_SEARCH_MAX_RESULTS,
+    )
+
+
+def clean_search_query(text: str) -> str:
+    query = text.strip()
+    prefixes = ("/search", "/s", "поиск", "найди", "поищи", "загугли")
+    lowered = query.lower()
+    for prefix in prefixes:
+        if lowered == prefix:
+            return ""
+        if lowered.startswith(f"{prefix} "):
+            query = query[len(prefix):].strip()
+            break
+    query = re.sub(r"^(?:пожалуйста|плиз|please)\s+", "", query, flags=re.IGNORECASE).strip()
+    return query
+
+
+# Result normalization and filtering
+
+def unique_search_results(results: list[dict[str, str]], limit: int = WEB_SEARCH_MAX_RESULTS) -> list[dict[str, str]]:
+    seen_urls: set[str] = set()
+    unique: list[dict[str, str]] = []
+    for result in results:
+        url = result.get("url", "").strip()
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        item = {
+            "title": result.get("title", "").strip() or url,
+            "url": url,
+            "snippet": result.get("snippet", "").strip(),
+            "domain": result.get("domain", "").strip(),
+            "published_date": result.get("published_date", "").strip(),
+            "score": result.get("score", "").strip(),
+        }
+        for key in ("reader_text", "verification", "latest_matching_version"):
+            if result.get(key):
+                item[key] = result.get(key, "").strip()
+        unique.append(item)
+        if len(unique) >= limit:
+            break
+    return unique
+
+
+def result_domain(url: str) -> str:
+    domain = urllib.parse.urlparse(url).netloc.lower()
+    return domain[4:] if domain.startswith("www.") else domain
+
+
+def result_matches_domains(result: dict[str, str], include_domains: list[str] | None) -> bool:
+    if not include_domains:
+        return True
+    domain = result_domain(result.get("url", ""))
+    allowed = [item.lower().lstrip(".") for item in include_domains if item.strip()]
+    return any(domain == item or domain.endswith(f".{item}") for item in allowed)
+
+
+def filter_results_by_domains(
+    results: list[dict[str, str]],
+    include_domains: list[str] | None,
+) -> list[dict[str, str]]:
+    if not include_domains:
+        return results
+    return [result for result in results if result_matches_domains(result, include_domains)]
+
+
+def result_path(url: str) -> str:
+    return urllib.parse.urlparse(url).path.lower()
+
+
+def is_minecraft_mod_result(result: dict[str, str]) -> bool:
+    url = result.get("url", "")
+    title = result.get("title", "").lower()
+    if "modpack" in title or title.startswith("browse mods"):
+        return False
+    domain = result_domain(url)
+    path = result_path(url)
+    if domain.endswith("curseforge.com"):
+        if path.startswith("/minecraft/mc-mods/"):
+            return True
+        if path == "/minecraft/search":
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            return query.get("class") == ["mc-mods"]
+        return False
+    if domain.endswith("modrinth.com"):
+        return path.startswith("/mod/") or path.startswith("/project/")
+    return False
+
+
+def filter_results_for_profile(results: list[dict[str, str]], profile_name: str) -> list[dict[str, str]]:
+    if profile_name == "minecraft_mods":
+        return [result for result in results if is_minecraft_mod_result(result)]
+    return results
+
+
+# Provider integrations: Tavily, Brave, DuckDuckGo
+
+def tavily_topic(query: str) -> str:
+    normalized = query.lower()
+    news_markers = ("новост", "сегодня", "сейчас", "latest", "today", "breaking", "news")
+    return "news" if any(marker in normalized for marker in news_markers) else "general"
+
+
+def normalized_tavily_depth(depth: str) -> str:
+    return "advanced" if depth == "advanced" else "basic"
+
+
+def normalized_tavily_raw_content(value: str) -> bool | str:
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"markdown", "text"}:
+        return normalized
+    return False
+
+
+def tavily_web_search(
+    query: str,
+    limit: int = WEB_SEARCH_MAX_RESULTS,
+    *,
+    search_depth: str = TAVILY_SEARCH_DEPTH,
+    include_domains: list[str] | None = None,
+) -> list[dict[str, str]]:
+    if not TAVILY_API_KEY:
+        return []
+    depth = normalized_tavily_depth(search_depth)
+    payload = {
+        "api_key": TAVILY_API_KEY,
+        "query": query,
+        "search_depth": depth,
+        "topic": tavily_topic(query),
+        "max_results": limit,
+        "include_answer": TAVILY_INCLUDE_ANSWER,
+        "include_raw_content": normalized_tavily_raw_content(TAVILY_INCLUDE_RAW_CONTENT),
+        "include_domains": include_domains or [],
+        "include_favicon": False,
+    }
+    if depth == "advanced":
+        payload["chunks_per_source"] = TAVILY_ADVANCED_CHUNKS_PER_SOURCE
+    try:
+        parsed = http_post_json(
+            TAVILY_SEARCH_URL,
+            json_body=payload,
+            headers={"Accept": "application/json", "Content-Type": "application/json"},
+        )
+    except SearchHTTPError as exc:
+        raise SearchProviderError(f"Tavily request failed: {exc}") from exc
+    results = [
+        {
+            "title": str(item.get("title") or ""),
+            "url": str(item.get("url") or ""),
+            "snippet": str(item.get("content") or ""),
+            "domain": str(item.get("domain") or "") or result_domain(str(item.get("url") or "")),
+            "published_date": str(item.get("published_date") or ""),
+            "score": str(item.get("score") or ""),
+        }
+        for item in parsed.get("results") or []
+        if isinstance(item, dict)
+    ]
+    return unique_search_results(filter_results_by_domains(results, include_domains), limit)
+
+
+def brave_web_search(query: str, limit: int = WEB_SEARCH_MAX_RESULTS) -> list[dict[str, str]]:
+    if not BRAVE_SEARCH_API_KEY:
+        return []
+    try:
+        parsed = http_get_json(
+            BRAVE_SEARCH_URL,
+            params={"q": query, "count": limit, "text_decorations": "false", "search_lang": "ru"},
+            headers={"Accept": "application/json", "X-Subscription-Token": BRAVE_SEARCH_API_KEY},
+        )
+    except SearchHTTPError as exc:
+        raise SearchProviderError(f"Brave request failed: {exc}") from exc
+    return unique_search_results(
+        [
+            {
+                "title": str(item.get("title") or ""),
+                "url": str(item.get("url") or ""),
+                "snippet": str(item.get("description") or ""),
+            }
+            for item in ((parsed.get("web") or {}).get("results") or [])
+            if isinstance(item, dict)
+        ],
+        limit,
+    )
+
+
+def collect_duckduckgo_topics(topics: list[Any], results: list[dict[str, str]]) -> None:
+    for topic in topics:
+        if not isinstance(topic, dict):
+            continue
+        nested = topic.get("Topics")
+        if isinstance(nested, list):
+            collect_duckduckgo_topics(nested, results)
+            continue
+        url = str(topic.get("FirstURL") or "")
+        text = str(topic.get("Text") or "")
+        if url and text:
+            results.append({"title": text.split(" - ", 1)[0].strip() or url, "url": url, "snippet": text})
+
+
+def duckduckgo_web_search(query: str, limit: int = WEB_SEARCH_MAX_RESULTS) -> list[dict[str, str]]:
+    try:
+        parsed = http_get_json(
+            "https://api.duckduckgo.com/",
+            params={"q": query, "format": "json", "no_html": 1, "skip_disambig": 1},
+            headers={"Accept": "application/json", **default_http_headers("search")},
+        )
+    except SearchHTTPError as exc:
+        raise SearchProviderError(f"DuckDuckGo request failed: {exc}") from exc
+    results: list[dict[str, str]] = []
+    abstract_url = str(parsed.get("AbstractURL") or "")
+    abstract = str(parsed.get("AbstractText") or "")
+    heading = str(parsed.get("Heading") or "")
+    if abstract_url and (abstract or heading):
+        results.append({"title": heading or abstract_url, "url": abstract_url, "snippet": abstract})
+    if isinstance(parsed.get("RelatedTopics"), list):
+        collect_duckduckgo_topics(parsed["RelatedTopics"], results)
+    return unique_search_results(results, limit)
+
+
+def provider_web_search(
+    query: str,
+    limit: int,
+    *,
+    search_depth: str = TAVILY_SEARCH_DEPTH,
+    include_domains: list[str] | None = None,
+) -> list[dict[str, str]]:
+    if not query or not WEB_SEARCH_ENABLED:
+        return []
+    providers: list[tuple[str, Any]] = []
+    if TAVILY_API_KEY:
+        providers.append(("tavily", lambda: tavily_web_search(query, limit, search_depth=search_depth, include_domains=include_domains)))
+    if BRAVE_SEARCH_API_KEY:
+        providers.append(("brave", lambda: brave_web_search(query, limit)))
+    providers.append(("duckduckgo", lambda: duckduckgo_web_search(query, limit)))
+    for name, provider in providers:
+        try:
+            return provider()
+        except SearchProviderError as exc:
+            logger.info("%s search provider failed for %r: %s", name, query, exc)
+    logger.warning("All search providers failed for query %r", query)
+    return []
+
+
+# Specialized registries: Modrinth
+
+def map_modrinth_hits(hits: Any, limit: int) -> list[dict[str, str]]:
+    results: list[dict[str, str]] = []
+    for item in hits or []:
+        try:
+            hit = ModrinthSearchHit.model_validate(item)
+        except ValidationError as exc:
+            logger.info("Modrinth search hit validation failed: %s", exc)
+            continue
+        slug = str(hit.slug or hit.project_id or "").strip()
+        if not slug:
+            continue
+        title = str(hit.title or slug)
+        description = str(hit.description or "")
+        downloads = hit.downloads
+        follows = hit.follows
+        stats = []
+        if downloads is not None:
+            stats.append(f"downloads: {downloads}")
+        if follows is not None:
+            stats.append(f"follows: {follows}")
+        snippet = description
+        if stats:
+            snippet = f"{snippet} ({', '.join(stats)})".strip()
+        results.append(
+            {
+                "title": f"{title} - Modrinth",
+                "url": f"https://modrinth.com/mod/{slug}",
+                "snippet": snippet,
+                "domain": "modrinth.com",
+                "published_date": str(hit.date_created or ""),
+                "score": str(downloads or hit.score or ""),
+            }
+        )
+    return unique_search_results(results, limit)
+
+
+def modrinth_search_request(
+    search_text: str,
+    limit: int,
+    *,
+    version: str = "",
+    loader: str = "",
+    topic: str = "",
+    index: str = "relevance",
+) -> list[dict[str, str]]:
+    facets = [["project_type:mod"]]
+    if version:
+        facets.append([f"versions:{version}"])
+    if loader:
+        facets.append([f"categories:{loader}"])
+    if topic:
+        facets.append([f"categories:{topic}"])
+    params = {
+        "query": search_text or topic or "minecraft mods",
+        "limit": str(max(1, min(25, limit))),
+        "index": index,
+        "facets": json.dumps(facets, ensure_ascii=False),
+    }
+    try:
+        parsed = http_get_json(
+            MODRINTH_SEARCH_URL,
+            params=params,
+            headers={"Accept": "application/json", **default_http_headers("search")},
+        )
+    except SearchHTTPError as exc:
+        logger.info("Modrinth API search failed for %r: %s", search_text, exc)
+        return []
+    if not isinstance(parsed, dict):
+        logger.info("Modrinth API search returned malformed payload for %r", search_text)
+        return []
+    return map_modrinth_hits(parsed.get("hits"), limit)
+
+
+def modrinth_api_search(query: str, limit: int) -> list[dict[str, str]]:
+    version = minecraft_version(query)
+    loader = minecraft_loader(query)
+    topic = minecraft_topic(query)
+    search_text = topic or "minecraft mods"
+    index = "downloads" if looks_like_recommendation_search(query) else "relevance"
+    return modrinth_search_request(search_text, limit, version=version, loader=loader, topic=topic, index=index)
+
+
+def modrinth_candidate_search(candidate_name: str, constraints: SearchConstraints, limit: int = 5) -> list[dict[str, str]]:
+    return modrinth_search_request(
+        candidate_name,
+        limit,
+        version=constraints.game_version,
+        loader=constraints.loader,
+        index="relevance",
+    )
+
+
+def modrinth_versions(project_slug: str) -> list[dict[str, Any]]:
+    if not project_slug:
+        return []
+    safe_slug = urllib.parse.quote(project_slug, safe="")
+    try:
+        parsed = http_get_json(
+            f"{MODRINTH_PROJECT_URL}/{safe_slug}/version",
+            headers={"Accept": "application/json", **default_http_headers("search")},
+        )
+    except SearchHTTPError as exc:
+        logger.info("Modrinth version lookup failed for %s: %s", project_slug, exc)
+        return []
+    if not isinstance(parsed, list):
+        logger.info("Modrinth version lookup returned malformed payload for %s", project_slug)
+        return []
+    versions: list[dict[str, Any]] = []
+    for item in parsed:
+        try:
+            versions.append(ModrinthVersion.model_validate(item).model_dump())
+        except ValidationError as exc:
+            logger.info("Modrinth version validation failed for %s: %s", project_slug, exc)
+    return versions
+
+
+def slug_from_modrinth_result(result: dict[str, str]) -> str:
+    parsed = urllib.parse.urlparse(result.get("url", ""))
+    parts = [part for part in parsed.path.split("/") if part]
+    return parts[-1] if parts else ""
+
+
+def version_matches_constraints(item: dict[str, Any], constraints: SearchConstraints) -> bool:
+    game_versions = [str(value).lower() for value in item.get("game_versions") or []]
+    loaders = [str(value).lower() for value in item.get("loaders") or []]
+    if constraints.game_version and constraints.game_version.lower() not in game_versions:
+        return False
+    if constraints.loader and constraints.loader.lower() not in loaders:
+        return False
+    return True
+
+
+def latest_modrinth_version(project_slug: str, constraints: SearchConstraints) -> VersionResolution:
+    versions = [item for item in modrinth_versions(project_slug) if version_matches_constraints(item, constraints)]
+    versions.sort(key=lambda item: str(item.get("date_published") or ""), reverse=True)
+    if not versions:
+        return VersionResolution(
+            entity_name=project_slug,
+            requested_game_version=constraints.game_version,
+            loader=constraints.loader,
+            package_ecosystem="modrinth",
+            source_url=f"https://modrinth.com/mod/{project_slug}/versions",
+            notes="No matching Modrinth version was confirmed for the requested constraints.",
+        )
+    latest = versions[0]
+    samples = [str(item.get("version_number") or "") for item in versions[:5] if item.get("version_number")]
+    return VersionResolution(
+        entity_name=project_slug,
+        requested_game_version=constraints.game_version,
+        loader=constraints.loader,
+        package_ecosystem="modrinth",
+        latest_matching_version=str(latest.get("version_number") or ""),
+        release_date=str(latest.get("date_published") or ""),
+        source_url=f"https://modrinth.com/mod/{project_slug}/versions",
+        all_matching_versions_sample=samples,
+        confidence="high",
+        notes="Latest matching Modrinth version for the requested constraints.",
+    )
+
+
+# Result enrichment: Jina Reader
+
+def jina_reader_endpoint(url: str) -> str:
+    base = JINA_READER_URL.rstrip("/") + "/"
+    return f"{base}{url}"
+
+
+def compact_reader_markdown(markdown: str, limit: int = JINA_READER_MAX_CHARS) -> str:
+    lines: list[str] = []
+    for raw_line in markdown.splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line:
+            continue
+        if line.lower().startswith(("image:", "images:", "links/references:")):
+            continue
+        lines.append(line)
+        if sum(len(item) for item in lines) >= limit:
+            break
+    compacted = "\n".join(lines)
+    return compacted[:limit].strip()
+
+
+def read_url_with_jina(url: str) -> str:
+    if not JINA_READER_ENABLED or not url:
+        return ""
+    try:
+        text = http_get_text(
+            jina_reader_endpoint(url),
+            headers={
+            "Accept": "text/plain",
+            **default_http_headers("search-reader"),
+            "X-Respond-With": "markdown",
+            },
+        )
+        return compact_reader_markdown(text)
+    except SearchHTTPError as exc:
+        logger.info("Jina Reader failed for %s: %s", url, exc)
+        return ""
+
+
+def should_read_search_pages(query: str, plan: SearchPlan | None) -> bool:
+    return looks_like_deep_context_search(query)
+
+
+def enrich_results_with_reader(
+    query: str,
+    results: list[dict[str, str]],
+    plan: SearchPlan | None,
+    *,
+    lux: bool = False,
+) -> list[dict[str, str]]:
+    if not results or not should_read_search_pages(query, plan):
+        return results
+    read_limit = JINA_LUX_READ_RESULTS if lux else JINA_FREE_READ_RESULTS
+    if read_limit <= 0:
+        return results
+    enriched: list[dict[str, str]] = []
+    for index, result in enumerate(results):
+        item = dict(result)
+        if index < read_limit:
+            reader_text = read_url_with_jina(item.get("url", ""))
+            if reader_text:
+                item["reader_text"] = reader_text
+        enriched.append(item)
+    return enriched
+
+
+# Entity extraction and candidate verification
+
+def result_to_candidate_verification(
+    candidate_name: str,
+    result: dict[str, str],
+    constraints: SearchConstraints,
+    *,
+    confidence: str = "medium",
+) -> CandidateVerification:
+    return CandidateVerification(
+        candidate_name=candidate_name,
+        exists=True,
+        supports_constraints=True,
+        trusted_source=result_domain(result.get("url", "")),
+        source_title=result.get("title", ""),
+        source_url=result.get("url", ""),
+        source_snippet=result.get("snippet", ""),
+        confidence=confidence,
+    )
+
+
+def result_from_candidate_verification(verification: CandidateVerification) -> dict[str, str]:
+    snippet_parts = [verification.source_snippet]
+    if verification.latest_version and verification.latest_version.latest_matching_version:
+        snippet_parts.append(
+            "Latest matching version: "
+            f"{verification.latest_version.latest_matching_version}"
+            f" ({verification.latest_version.release_date})"
+        )
+    if verification.caveats:
+        snippet_parts.append(verification.caveats)
+    result = {
+        "title": verification.source_title or verification.candidate_name,
+        "url": verification.source_url,
+        "snippet": " ".join(part for part in snippet_parts if part).strip(),
+        "domain": verification.trusted_source,
+        "published_date": verification.latest_version.release_date if verification.latest_version else "",
+        "score": "",
+        "verification": verification.confidence,
+    }
+    if verification.latest_version and verification.latest_version.latest_matching_version:
+        result["latest_matching_version"] = verification.latest_version.latest_matching_version
+    return result
+
+
+def normalized_name_contains(result: dict[str, str], candidate_name: str) -> bool:
+    candidate = normalize_entity_name(candidate_name).lower()
+    haystack = " ".join(
+        [
+            normalize_entity_name(result.get("title", "")).lower(),
+            slug_entity_from_url(result.get("url", "")).lower(),
+        ]
+    )
+    return candidate in haystack or haystack in candidate
+
+
+def trusted_domains_for_constraints(constraints: SearchConstraints) -> list[str]:
+    if constraints.profile_name == "minecraft_mods":
+        return ["modrinth.com", "curseforge.com"]
+    if constraints.package_ecosystem == "npm":
+        return ["npmjs.com", "github.com"]
+    if constraints.package_ecosystem == "pypi":
+        return ["pypi.org", "github.com"]
+    if constraints.package_ecosystem == "maven":
+        return ["central.sonatype.com", "mvnrepository.com", "github.com"]
+    return []
+
+
+def verify_minecraft_candidate(candidate_name: str, constraints: SearchConstraints) -> CandidateVerification:
+    hits = modrinth_candidate_search(candidate_name, constraints, 5)
+    selected = next((item for item in hits if normalized_name_contains(item, candidate_name)), None)
+    if not selected:
+        return CandidateVerification(
+            candidate_name=candidate_name,
+            caveats="No Modrinth project/file was confirmed for the requested constraints.",
+        )
+    verification = result_to_candidate_verification(candidate_name, selected, constraints, confidence="high")
+    slug = slug_from_modrinth_result(selected)
+    if constraints.game_version or constraints.loader:
+        version = latest_modrinth_version(slug, constraints)
+        verification.latest_version = version
+        verification.supports_constraints = bool(version.latest_matching_version)
+        if not verification.supports_constraints:
+            verification.caveats = version.notes
+    return verification
+
+
+def verify_candidate_for_list(
+    candidate_name: str,
+    constraints: SearchConstraints,
+    domain_context: str = "",
+) -> CandidateVerification:
+    if constraints.profile_name == "minecraft_mods":
+        return verify_minecraft_candidate(candidate_name, constraints)
+    exact_query = " ".join(
+        part
+        for part in (
+            candidate_name,
+            constraints.language,
+            constraints.package_ecosystem,
+            "official documentation package registry GitHub",
+            domain_context,
+        )
+        if part
+    )
+    results = provider_web_search(
+        exact_query,
+        WEB_SEARCH_MAX_RESULTS,
+        search_depth=TAVILY_SEARCH_DEPTH,
+        include_domains=trusted_domains_for_constraints(constraints),
+    )
+    selected = next((item for item in results if normalized_name_contains(item, candidate_name)), None)
+    if not selected:
+        return CandidateVerification(
+            candidate_name=candidate_name,
+            caveats="No trusted source confirmed this candidate during targeted lookup.",
+        )
+    return result_to_candidate_verification(candidate_name, selected, constraints)
+
+
+def add_missing_core_candidate_verifications(
+    query: str,
+    plan: SearchPlan,
+    results: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    candidates = core_recall_candidates(query, plan.profile_name)
+    if not candidates:
+        return results
+    constraints = query_constraints(query, plan.profile_name)
+    known_entities = extract_allowed_entities(results)
+    augmented = list(results)
+    for candidate in candidates:
+        if candidate_in_allowed_entities(candidate, known_entities):
+            continue
+        verification = verify_candidate_for_list(candidate, constraints, query)
+        plan.verified_candidates.append(verification)
+        if verification.latest_version:
+            plan.latest_versions.append(verification.latest_version)
+        if verification.include_in_answer:
+            augmented.append(result_from_candidate_verification(verification))
+            known_entities.add(candidate)
+        else:
+            plan.verification_notes.append(f"{candidate}: {verification.caveats or 'not confirmed'}")
+    return augmented
+
+
+def package_name_from_latest_query(query: str) -> str:
+    cleaned = re.sub(r"[?!.]+$", "", query.strip())
+    patterns = (
+        r"(?:latest|current|last)\s+version\s+(?:of\s+)?([@\w./-]+)",
+        r"([@\w./-]+)\s+(?:latest|current|last)\s+version",
+        r"(?:последняя|актуальная|ласт)\s+версия\s+([@\w./-]+)",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, cleaned, flags=re.IGNORECASE)
+        if match:
+            return match.group(1).strip()
+    tokens = re.findall(r"[@A-Za-z0-9][@A-Za-z0-9._/-]*", cleaned)
+    ignored = {"latest", "current", "last", "version", "what", "is", "the"}
+    useful = [token for token in tokens if token.lower() not in ignored]
+    return useful[-1] if useful else ""
+
+
+# Specialized registries: npm and PyPI
+
+def latest_npm_version(package_name: str, constraints: SearchConstraints) -> VersionResolution:
+    safe_name = urllib.parse.quote(package_name, safe="@")
+    source_url = f"https://www.npmjs.com/package/{package_name}"
+    try:
+        parsed = http_get_json(
+            f"https://registry.npmjs.org/{safe_name}",
+            headers={"Accept": "application/json", **default_http_headers("search")},
+        )
+    except SearchHTTPError as exc:
+        logger.info("npm latest lookup failed for %s: %s", package_name, exc)
+        return VersionResolution(entity_name=package_name, package_ecosystem="npm", source_url=source_url)
+    try:
+        metadata = NpmPackageMetadata.model_validate(parsed)
+    except ValidationError as exc:
+        logger.info("npm metadata validation failed for %s: %s", package_name, exc)
+        return VersionResolution(entity_name=package_name, package_ecosystem="npm", source_url=source_url)
+    latest = str(metadata.dist_tags.get("latest") or "")
+    release_date = str(metadata.time.get(latest) or "")
+    return VersionResolution(
+        entity_name=package_name,
+        package_ecosystem="npm",
+        latest_matching_version=latest,
+        release_date=release_date,
+        source_url=source_url,
+        confidence="high" if latest else "low",
+        notes="Latest npm dist-tag matching package registry data." if latest else "No npm latest dist-tag was confirmed.",
+    )
+
+
+def latest_pypi_version(package_name: str, constraints: SearchConstraints) -> VersionResolution:
+    source_url = f"https://pypi.org/project/{package_name}/"
+    safe_name = urllib.parse.quote(package_name, safe="")
+    try:
+        parsed = http_get_json(
+            f"https://pypi.org/pypi/{safe_name}/json",
+            headers={"Accept": "application/json", **default_http_headers("search")},
+        )
+    except SearchHTTPError as exc:
+        logger.info("PyPI latest lookup failed for %s: %s", package_name, exc)
+        return VersionResolution(entity_name=package_name, package_ecosystem="pypi", source_url=source_url)
+    try:
+        metadata = PyPIProjectMetadata.model_validate(parsed)
+    except ValidationError as exc:
+        logger.info("PyPI metadata validation failed for %s: %s", package_name, exc)
+        return VersionResolution(entity_name=package_name, package_ecosystem="pypi", source_url=source_url)
+    latest = str(metadata.info.version or "")
+    release_files = metadata.releases.get(latest) or []
+    release_date = ""
+    if release_files:
+        release_date = str(release_files[0].upload_time_iso_8601 or "")
+    return VersionResolution(
+        entity_name=package_name,
+        package_ecosystem="pypi",
+        latest_matching_version=latest,
+        release_date=release_date,
+        source_url=source_url,
+        confidence="high" if latest else "low",
+        notes="Latest PyPI version matching package registry data." if latest else "No PyPI version was confirmed.",
+    )
+
+
+def latest_version_for_constraints(entity: str, constraints: SearchConstraints) -> VersionResolution:
+    ecosystem = constraints.package_ecosystem
+    if not ecosystem:
+        lowered = constraints.raw_query.lower()
+        if "npm" in lowered or any(marker in lowered for marker in ("javascript", "typescript", "node", "js ")):
+            ecosystem = "npm"
+        elif "pypi" in lowered or "python" in lowered:
+            ecosystem = "pypi"
+    if ecosystem == "npm":
+        return latest_npm_version(entity, constraints)
+    if ecosystem == "pypi":
+        return latest_pypi_version(entity, constraints)
+    if constraints.profile_name == "minecraft_mods":
+        verification = verify_minecraft_candidate(entity, constraints)
+        if verification.latest_version:
+            return verification.latest_version
+    return VersionResolution(entity_name=entity, package_ecosystem=ecosystem, notes="No registry resolver matched this query.")
+
+
+def result_from_version_resolution(version: VersionResolution) -> dict[str, str]:
+    snippet = version.notes
+    if version.latest_matching_version:
+        snippet = (
+            f"Latest matching version: {version.latest_matching_version}. "
+            f"Release date: {version.release_date or 'not provided'}. {version.notes}"
+        )
+    return {
+        "title": f"{version.entity_name} latest version",
+        "url": version.source_url,
+        "snippet": snippet,
+        "domain": result_domain(version.source_url),
+        "published_date": version.release_date,
+        "score": "",
+        "latest_matching_version": version.latest_matching_version,
+    }
+
+
+# Public search orchestration and context assembly
+
+def web_search_with_plan(query: str) -> tuple[list[dict[str, str]], SearchPlan]:
+    if not looks_like_recommendation_search(query):
+        profile = select_domain_profile(query)
+        plan = SearchPlan(profile_name="single_query", queries=[query], candidate_pool_target=WEB_SEARCH_MAX_RESULTS)
+        results = provider_web_search(query, WEB_SEARCH_MAX_RESULTS, search_depth=TAVILY_SEARCH_DEPTH)
+        constraints = query_constraints(query, profile.name)
+        focus_entity = package_name_from_latest_query(query) if looks_like_latest_version_lookup(query) else ""
+        if focus_entity:
+            version = latest_version_for_constraints(focus_entity, constraints)
+            plan.latest_versions.append(version)
+            if version.source_url:
+                results.append(result_from_version_resolution(version))
+        elif is_contradiction_or_correction(query):
+            candidate = next((item for item in core_recall_candidates(query, profile.name) if item.lower() in query.lower()), "")
+            if candidate:
+                verification = verify_candidate_for_list(candidate, constraints, query)
+                plan.verified_candidates.append(verification)
+                if verification.include_in_answer:
+                    results.append(result_from_candidate_verification(verification))
+        return unique_search_results(results, WEB_SEARCH_MAX_RESULTS), plan
+
+    plan = build_search_plan(query)
+    results: list[dict[str, str]] = []
+    result_limit = plan.candidate_pool_target or candidate_pool_target(query)
+    if plan.profile_name == "minecraft_mods":
+        results.extend(modrinth_api_search(query, result_limit))
+    per_query_limit = (
+        result_limit
+        if len(plan.queries) == 1
+        else max(WEB_SEARCH_MAX_RESULTS, (result_limit + len(plan.queries) - 1) // len(plan.queries))
+    )
+    for search_query in plan.queries:
+        fetched = provider_web_search(
+            search_query,
+            per_query_limit,
+            search_depth=TAVILY_RECOMMENDATION_SEARCH_DEPTH,
+            include_domains=plan.include_domains,
+        )
+        results.extend(filter_results_for_profile(fetched, plan.profile_name))
+    results = unique_search_results(results, result_limit)
+    results = add_missing_core_candidate_verifications(query, plan, results)
+    return unique_search_results(results, result_limit), plan
+
+
+def web_search(query: str) -> list[dict[str, str]]:
+    results, _plan = web_search_with_plan(query)
+    return results
+
+
+def web_search_context(
+    query: str,
+    results: list[dict[str, str]],
+    plan: SearchPlan | None = None,
+    search_mode: str = "normal",
+) -> str:
+    checked_at = now_local().strftime("%d.%m.%Y %H:%M")
+    if not results:
+        return (
+            f"WEB SEARCH CONTEXT\nQuery: {query}\nChecked at: {checked_at}\n"
+            "No search results were available. HARD STOP: do not create a factual list, do not infer entities, "
+            "and do not replace missing facts with theory. Say that there is no confirmed information."
+        )
+    lines = [
+        "WEB SEARCH CONTEXT",
+        f"Query: {query}",
+        f"Checked at: {checked_at}",
+    ]
+    if plan:
+        lines.extend(
+            [
+                f"Search profile: {plan.profile_name}",
+                "Search plan used multiple targeted queries. Treat search results as candidate evidence, not as a final answer.",
+                f"Candidate pool target: {plan.candidate_pool_target or len(results)}",
+            ]
+        )
+        if plan.verified_candidates:
+            lines.append(
+                "Core recall check ran targeted lookup for obvious candidates that were missing from the first result pool. "
+                "Use only candidates confirmed by a trusted source."
+            )
+        if plan.latest_versions:
+            lines.append(
+                "Latest-version resolver ran for constrained version questions. Treat latest as latest matching the requested constraints, not latest overall."
+            )
+        if plan.verification_notes:
+            lines.append("Unconfirmed candidate notes: " + "; ".join(plan.verification_notes[:8]))
+    lines.extend(
+        [
+            "Use these results only when relevant. When mentioning sources, write source names or URLs naturally.",
+            "Search is a source of facts, not a basis for speculative reasoning. Do not infer new entities or claims from weak snippets.",
+            "Use directly supported facts from the results. If evidence is weak or missing, say that clearly.",
+            "For recommendation lists, prefer names, platform/version compatibility, and popularity supported by the results.",
+            "If the user requested many items, group them by category only when those categories have actual items.",
+            "Absence from the first search results is not evidence that an entity does not exist.",
+            "Do not write strong negative claims such as 'does not exist', 'does not support this version', or 'no official files' unless an exact entity lookup for the requested constraints was performed and the checked sources support that negative.",
+            "If exact lookup is weak or missing, say that the current check did not confirm it and that a targeted project/registry page check is needed.",
+            "For user corrections or contradictions, discard the old weak context for that entity and answer only after the fresh targeted lookup.",
+            "Never expose internal retrieval labels such as fact-locked, ALLOWED ENTITIES, selector mode, allow-list, validation, or graph.",
+            "Do not use bracketed numeric citations like [1], [1, 4], or [1, 4, 5] in the final answer.",
+        ]
+    )
+    if search_mode == "strict":
+        lines.extend(
+            [
+                "Strict mode is active because the user explicitly requested verified/official/exact results.",
+                "The model may only select and render facts from this search context and the provided entity list.",
+                "After search, allowed outputs are directly supported facts or 'no confirmation'. Do not add interpretation after weak or missing evidence.",
+                "Hard stop: if confirmed data is missing, end that branch of the answer. Do not replace missing facts with theory or industry explanations.",
+                "Avoid unsupported generalizations such as 'обычно', 'чаще всего', 'как правило', 'in the ecosystem', 'usually', or 'often'.",
+                "Concrete named items in factual lists must be exact selections from VERIFIED ENTITY SET.",
+            ]
+        )
+    for index, result in enumerate(results, start=1):
+        meta = []
+        if result.get("domain"):
+            meta.append(f"Domain: {result['domain']}")
+        if result.get("published_date"):
+            meta.append(f"Published: {result['published_date']}")
+        if result.get("score"):
+            meta.append(f"Score: {result['score']}")
+        if result.get("verification"):
+            meta.append(f"Verification: {result['verification']}")
+        if result.get("latest_matching_version"):
+            meta.append(f"Latest matching version: {result['latest_matching_version']}")
+        meta_text = "\n".join(meta)
+        if meta_text:
+            meta_text = f"\n{meta_text}"
+        reader_text = result.get("reader_text", "")
+        reader_block = f"\nReader excerpt:\n{reader_text}" if reader_text else ""
+        lines.append(f"[{index}] {result['title']}\nURL: {result['url']}{meta_text}\nSnippet: {result['snippet']}{reader_block}")
+    return "\n\n".join(lines)
+
+
+# Entity extraction / allow-list helpers
+
+def normalize_entity_name(value: str) -> str:
+    cleaned = re.sub(r"\s+", " ", value).strip(" \t\n\r-_|/\\")
+    cleaned = re.sub(r"<[^>]+>", "", cleaned)
+    cleaned = re.sub(r"\*\*|__", "", cleaned)
+    return cleaned[:80].strip()
+
+
+def is_generic_entity_name(value: str) -> bool:
+    normalized = normalize_entity_name(value).lower()
+    if not normalized or len(normalized) < 3:
+        return True
+    if normalized in GENERIC_ENTITY_NAMES:
+        return True
+    if re.fullmatch(r"\d+(?:\.\d+)*", normalized):
+        return True
+    if len(normalized.split()) > 8:
+        return True
+    return False
+
+
+def title_entity(title: str) -> str:
+    cleaned = re.sub(r"\s*[-|–—]\s*.*$", "", title).strip()
+    cleaned = re.sub(r"\s+(minecraft|mods?|mod|curseforge|modrinth)\b.*$", "", cleaned, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"\([^)]*\)", "", cleaned).strip()
+    cleaned = normalize_entity_name(cleaned)
+    return "" if is_generic_entity_name(cleaned) else cleaned
+
+
+def slug_entity_from_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    path_parts = [part for part in parsed.path.split("/") if part]
+    if not path_parts:
+        return ""
+    slug = urllib.parse.unquote(path_parts[-1]).replace("-", " ").replace("_", " ")
+    slug = normalize_entity_name(slug)
+    return "" if is_generic_entity_name(slug) else slug
+
+
+def extract_allowed_entities(results: list[dict[str, str]] | None) -> set[str]:
+    """Extract hard allowed entities only from stable fields: title and URL slug.
+
+    Snippet regex extraction is intentionally forbidden. Snippets are noisy evidence,
+    not a safe source of entity names for strict selection.
+    """
+    entities: set[str] = set()
+    if not results:
+        return entities
+    for result in results:
+        title = title_entity(result.get("title", ""))
+        if title:
+            entities.add(title)
+        slug = slug_entity_from_url(result.get("url", ""))
+        if slug:
+            entities.add(slug)
+    return entities
+
+
+def allowed_entities_context(entities: set[str] | None) -> str:
+    if not entities:
+        return (
+            "VERIFIED ENTITY SET\n"
+            "No verified entities were extracted from stable source fields. In strict list answers, do not name concrete entities."
+        )
+    sorted_entities = sorted(entities, key=lambda item: item.lower())[:120]
+    return (
+        "VERIFIED ENTITY SET\n"
+        "For factual lists, concrete named items must be exact selections from this set. "
+        "Do not create entities outside this list:\n"
+        + "\n".join(f"- {entity}" for entity in sorted_entities)
+    )
+
+
+def candidate_name_from_line(line: str) -> str:
+    cleaned = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line).strip()
+    cleaned = re.sub(r"<[^>]+>", "", cleaned)
+    cleaned = re.sub(r"\*\*|__", "", cleaned)
+    cleaned = cleaned.split(" — ", 1)[0].split(" - ", 1)[0].split(":", 1)[0].strip()
+    cleaned = re.sub(r"\([^)]*\)", "", cleaned).strip()
+    return normalize_entity_name(cleaned)
+
+
+def is_list_item(line: str) -> bool:
+    return bool(re.match(r"^\s*(?:[-*•]|\d+[.)])\s+\S+", line))
+
+
+def candidate_in_allowed_entities(candidate: str, entities: set[str] | None) -> bool:
+    if not entities:
+        return False
+    normalized = normalize_entity_name(candidate).lower()
+    return any(normalized == normalize_entity_name(entity).lower() for entity in entities)
+
+
+def answer_is_no_confirmation(answer: str) -> bool:
+    normalized = answer.lower()
+    return any(pattern in normalized for pattern in NO_CONFIRMATION_PATTERNS)
+
+
+def strip_empty_tail_sections(answer: str) -> str:
+    lines = answer.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    while lines:
+        last = lines[-1].strip().lower().rstrip(":")
+        if last in {"важно", "могу дальше", "notes", "important", "next"}:
+            lines.pop()
+            while lines and not lines[-1].strip():
+                lines.pop()
+            continue
+        break
+    return "\n".join(lines).strip()
+
+
+def is_heading_only_block(block: str) -> bool:
+    lines = [line.strip() for line in block.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return False
+    line = re.sub(r"<[^>]+>", "", lines[0]).strip()
+    line = re.sub(r"^\*\*|\*\*$", "", line).strip()
+    if is_list_item(line):
+        return False
+    lowered = line.lower().rstrip(":")
+    if lowered in {"важно", "могу дальше", "notes", "important", "next"}:
+        return True
+    return line.endswith(":") or (len(line) <= 90 and not re.search(r"[.!?…]$", line))
+
+
+def strip_empty_sections(answer: str) -> str:
+    blocks = [block.strip() for block in re.split(r"\n\s*\n", answer) if block.strip()]
+    kept: list[str] = []
+    for index, block in enumerate(blocks):
+        if not is_heading_only_block(block):
+            kept.append(block)
+            continue
+        following = blocks[index + 1:]
+        next_block = next((item for item in following if item.strip()), "")
+        if not next_block or is_heading_only_block(next_block):
+            continue
+        kept.append(block)
+    return "\n\n".join(kept).strip()
+
+
+def hide_internal_labels(answer: str) -> str:
+    replacements = {
+        "fact-locked режиме": "строгом режиме проверки",
+        "fact-locked mode": "strict verification mode",
+        "fact-locked": "строгая проверка",
+        "ALLOWED ENTITIES": "подтверждённый список",
+        "allowed entities": "verified list",
+        "allowed_entities": "verified list",
+        "selector mode": "режим выбора из подтверждённых данных",
+        "allow-list": "подтверждённый список",
+        "allowlist": "подтверждённый список",
+    }
+    cleaned = answer
+    for old, new in replacements.items():
+        cleaned = re.sub(re.escape(old), new, cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def strip_validator_meta_lines(answer: str) -> str:
+    forbidden = (
+        "я убрал неподтверждённые пункты",
+        "я убрал неподтвержденные пункты",
+        "удалено по базе allowed_entities",
+        "allowed_entities",
+    )
+    kept = [
+        line
+        for line in answer.splitlines()
+        if not any(pattern in line.lower() for pattern in forbidden)
+    ]
+    return "\n".join(kept).strip()
+
+
+def presentation_sanitize(answer: str) -> str:
+    cleaned = strip_empty_tail_sections(answer)
+    cleaned = strip_validator_meta_lines(cleaned)
+    cleaned = strip_empty_sections(cleaned)
+    cleaned = hide_internal_labels(cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
+# Final answer safety validation
+
+class AnswerDraft(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    final_text: str
+    factual_items: list[str]
+    negative_claims: list[str]
+    uncertain_claims: list[str]
+    used_source_titles: list[str]
+    requires_exact_lookup: bool = False
+
+
+def parse_answer_draft_json(raw: str) -> AnswerDraft:
+    return AnswerDraft.model_validate_json(raw)
+
+
+def fact_locked_empty_entities_text() -> str:
+    return (
+        "Не нашёл достаточно подтверждённых источников, чтобы собрать точный список без догадок. "
+        "Можно сузить запрос по версии, платформе, категории или разрешить неполный список только из подтверждённых пунктов."
+    )
+
+
+def exact_lookup_was_recorded(context: WebSearchAugmentation) -> bool:
+    plan = context.search_plan
+    if not plan:
+        return False
+    return bool(plan.verified_candidates or plan.latest_versions)
+
+
+def weak_negative_claim_text() -> str:
+    return (
+        "В текущей проверке я не нашёл подтверждения в источниках. "
+        "Это не доказывает, что сущность не существует или не поддерживает ограничения; "
+        "для сильного отрицательного вывода нужна точечная проверка страницы проекта или реестра."
+    )
+
+
+def render_validated_answer_draft(draft: AnswerDraft, augmentation: WebSearchAugmentation) -> str:
+    if (draft.negative_claims or draft.requires_exact_lookup) and not exact_lookup_was_recorded(augmentation):
+        return weak_negative_claim_text()
+
+    answer = draft.final_text
+    if getattr(augmentation, "search_mode", "normal") == "strict" and draft.factual_items:
+        unsupported = {
+            normalize_entity_name(item).lower()
+            for item in draft.factual_items
+            if not candidate_in_allowed_entities(item, augmentation.allowed_entities)
+        }
+        if unsupported:
+            kept_lines = []
+            for line in answer.splitlines():
+                candidate = candidate_name_from_line(line) if is_list_item(line) else ""
+                if candidate and normalize_entity_name(candidate).lower() in unsupported:
+                    continue
+                kept_lines.append(line)
+            answer = "\n".join(kept_lines).strip()
+
+    return finalize_answer(answer, augmentation)
+
+
+def answer_has_substance(answer: str) -> bool:
+    for line in answer.splitlines():
+        stripped = line.strip()
+        if not stripped or is_heading_only_block(stripped):
+            continue
+        if is_list_item(stripped) or len(stripped) > 40:
+            return True
+    return False
+
+
+def finalize_answer(answer: str, context: WebSearchAugmentation) -> str:
+    answer = presentation_sanitize(answer)
+    if looks_like_negative_claim(answer) and not exact_lookup_was_recorded(context):
+        return weak_negative_claim_text()
+    if getattr(context, "search_mode", "normal") != "strict":
+        return answer
+    if context.early_exit_text:
+        return context.early_exit_text
+    if not context.results:
+        return (
+            "Не нашёл подтверждённых источников по этому запросу, поэтому не буду собирать список из памяти. "
+            "Попробуй уточнить версию, платформу или конкретную категорию."
+        )
+    if FACT_LOCK_REQUIRE_ALLOWED_ENTITY and not context.allowed_entities:
+        return fact_locked_empty_entities_text()
+
+    removed: list[str] = []
+    kept_lines: list[str] = []
+    for line in answer.splitlines():
+        if FACT_LOCK_REMOVE_META_REASONING and any(pattern in line.lower() for pattern in META_REASONING_PATTERNS):
+            removed.append(candidate_name_from_line(line) or "meta reasoning")
+            continue
+        if FACT_LOCK_REQUIRE_ALLOWED_ENTITY and is_list_item(line):
+            candidate = candidate_name_from_line(line)
+            supported = candidate_in_allowed_entities(candidate, context.allowed_entities)
+            if not supported:
+                removed.append(candidate)
+                continue
+        kept_lines.append(line)
+
+    cleaned = presentation_sanitize("\n".join(kept_lines).strip())
+    if not removed:
+        return answer
+    if answer_is_no_confirmation(answer) or answer_is_no_confirmation(cleaned):
+        return cleaned or fact_locked_empty_entities_text()
+    return cleaned if answer_has_substance(cleaned) else (
+        "Не смог подтвердить пункты списка источниками, поэтому не буду выдавать их как факт."
+    )
+
+
+def validate_fact_locked_answer(answer: str, augmentation: WebSearchAugmentation) -> str:
+    return finalize_answer(answer, augmentation)
+
+
+async def text_with_optional_web_search(
+    text: str,
+    history_rows: list[Any] | None = None,
+    *,
+    lux: bool = False,
+) -> WebSearchAugmentation:
+    if not should_use_web_search(text):
+        return WebSearchAugmentation(text=text)
+    query = contextual_search_query(text, history_rows)
+    if not query:
+        return WebSearchAugmentation(text=text)
+    search_mode = determine_search_mode(query)
+    fact_locked = search_mode == "strict"
+    try:
+        results, search_plan = await asyncio.to_thread(web_search_with_plan, query)
+        results = await asyncio.to_thread(enrich_results_with_reader, query, results, search_plan, lux=lux)
+        context = web_search_context(query, results, search_plan, search_mode)
+    except Exception as exc:
+        logger.warning("Web search failed for query %r: %s", query, exc)
+        context = (
+            f"WEB SEARCH CONTEXT\nQuery: {query}\nLive search failed. "
+            "HARD STOP: do not invent facts or lists from memory."
+        )
+        results = []
+        search_plan = SearchPlan(profile_name="failed", queries=[query])
+    allowed_entities = extract_allowed_entities(results)
+    early_exit_text = fact_locked_empty_entities_text() if fact_locked and results and not allowed_entities else ""
+    fact_lock_instruction = ""
+    if fact_locked:
+        fact_lock_instruction = (
+            "This is a strict factual retrieval task. Use only confirmed facts from search/context. "
+            "Do not use model knowledge outside the retrieved context. "
+            "Concrete named items in factual lists must be exact selections from VERIFIED ENTITY SET. "
+            "Do not create list items, names, products, packages, tools, APIs, mods, addons, versions, or compatibility claims from scratch. "
+            "If search did not confirm enough items, say that and provide a shorter verified answer. "
+            "Do not explain the industry, concept, ecosystem, trend, or why missing data might be missing. "
+            "Never expose internal labels such as fact-locked, ALLOWED ENTITIES, selector mode, allow-list, validation, or graph to the user. "
+        )
+    if fact_locked and not results:
+        fact_lock_instruction += "No verified results are available, so do not provide a factual list. "
+    if early_exit_text:
+        fact_lock_instruction += "No verified entities were extracted, so do not provide concrete named items. "
+    return WebSearchAugmentation(
+        text=(
+            f"{context}\n\n{allowed_entities_context(allowed_entities) if fact_locked else ''}\n\nUSER MESSAGE\n{text}\n\n"
+            f"{fact_lock_instruction}"
+            "Answer naturally from the search evidence. "
+            "If search context is weak or empty, say that clearly. "
+            "If a user points out a missed entity or disputes a version, rely on the fresh targeted lookup in this context; do not repeat an older weak negative. "
+            "Never turn absence from broad results into 'does not exist' or 'does not support this version' unless exact lookup evidence supports that. "
+            "For large recommendation lists, use concise categorized sections only if there are confirmed items for them; do not output empty sections. "
+            "Do not include bracketed numeric source citations like [1, 4, 5]."
+        ),
+        query=query,
+        fact_locked=fact_locked,
+        search_mode=search_mode,
+        results=results,
+        allowed_entities=allowed_entities,
+        search_plan=search_plan,
+        early_exit_text=early_exit_text,
+    )
