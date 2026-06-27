@@ -1215,6 +1215,171 @@ class SearchPipelineSmokeTests(unittest.TestCase):
         self.assertEqual(resolution.latest_matching_version, "10.4.16.80")
         self.assertEqual(resolution.release_date, "2025-05-21T13:09:52Z")
 
+    def test_legacy_cutoff_parser_handles_explicit_year_range(self) -> None:
+        window = web_search.parse_legacy_cutoff_window("Minecraft 1.12.2 updated 2024–2025")
+
+        self.assertEqual(window.cutoff_date.isoformat(), "2024-01-01")
+        self.assertEqual(window.upper_date.isoformat(), "2025-12-31")
+
+    def test_legacy_freshness_uses_latest_matching_artifact_not_project_latest(self) -> None:
+        constraints = web_search.SearchConstraints(
+            profile_name="minecraft_mods",
+            raw_query="Tinkers' Construct 1.12.2 обновляется до сих пор?",
+            game_version="1.12.2",
+            loader="forge",
+        )
+        selected = {
+            "title": "Tinkers' Construct - Modrinth",
+            "url": "https://modrinth.com/mod/tinkers-construct",
+            "snippet": "",
+        }
+        versions = [
+            {
+                "version_number": "3.9.0",
+                "date_published": "2025-06-01T00:00:00Z",
+                "game_versions": ["1.20.1"],
+                "loaders": ["forge"],
+            },
+            {
+                "version_number": "2.13.0",
+                "date_published": "2020-01-01T00:00:00Z",
+                "game_versions": ["1.12.2"],
+                "loaders": ["forge"],
+            },
+        ]
+
+        with patch("web_search.modrinth_candidate_search", return_value=[selected]):
+            with patch("web_search.modrinth_versions", return_value=versions):
+                result = web_search.resolve_legacy_freshness(
+                    "Tinkers' Construct",
+                    constraints,
+                    web_search.date(2024, 1, 1),
+                )
+
+        self.assertEqual(result.status, "stale_for_target_version")
+        self.assertEqual(result.latest_matching_artifact_version, "2.13.0")
+        self.assertEqual(result.latest_matching_artifact_date, "2020-01-01T00:00:00Z")
+
+    def test_legacy_freshness_marks_active_project_without_target_artifact(self) -> None:
+        constraints = web_search.SearchConstraints(
+            profile_name="minecraft_mods",
+            raw_query="Industrial Foregoing 1.12.2 обновляется?",
+            game_version="1.12.2",
+        )
+        selected = {
+            "title": "Industrial Foregoing - Modrinth",
+            "url": "https://modrinth.com/mod/industrial-foregoing",
+            "snippet": "",
+        }
+        versions = [
+            {
+                "version_number": "4.0.0",
+                "date_published": "2025-05-01T00:00:00Z",
+                "game_versions": ["1.20.1"],
+                "loaders": ["forge"],
+            }
+        ]
+
+        with patch("web_search.modrinth_candidate_search", return_value=[selected]):
+            with patch("web_search.modrinth_versions", return_value=versions):
+                result = web_search.resolve_legacy_freshness(
+                    "Industrial Foregoing",
+                    constraints,
+                    web_search.date(2024, 1, 1),
+                )
+
+        self.assertEqual(result.status, "active_project_but_stale_target_version")
+        self.assertIsNone(result.latest_matching_artifact_version)
+
+    def test_legacy_freshness_separates_fork_and_addon_statuses(self) -> None:
+        versions = [
+            {
+                "version_number": "1.0.0",
+                "date_published": "2025-01-01T00:00:00Z",
+                "game_versions": ["1.12.2"],
+                "loaders": ["forge"],
+            }
+        ]
+
+        def fake_candidate_search(candidate: str, *_args: object, **_kwargs: object) -> list[dict[str, str]]:
+            slug = candidate.lower().replace(" ", "-")
+            return [{"title": f"{candidate} - Modrinth", "url": f"https://modrinth.com/mod/{slug}", "snippet": ""}]
+
+        with patch("web_search.modrinth_candidate_search", side_effect=fake_candidate_search):
+            with patch("web_search.modrinth_versions", return_value=versions):
+                fork = web_search.resolve_legacy_freshness(
+                    "Galacticraft fork",
+                    web_search.SearchConstraints(
+                        profile_name="minecraft_mods",
+                        raw_query="Galacticraft 1.12.2 fork обновляется в 2025?",
+                        game_version="1.12.2",
+                        loader="forge",
+                    ),
+                    web_search.date(2025, 1, 1),
+                    web_search.date(2025, 12, 31),
+                )
+                addon = web_search.resolve_legacy_freshness(
+                    "AE2 Addon",
+                    web_search.SearchConstraints(
+                        profile_name="minecraft_mods",
+                        raw_query="Есть ли живые аддоны для Applied Energistics 2 на 1.12.2?",
+                        game_version="1.12.2",
+                        loader="forge",
+                    ),
+                    web_search.date(2024, 1, 1),
+                )
+
+        self.assertEqual(fork.status, "fork_active")
+        self.assertEqual(addon.status, "addon_active_base_stale")
+
+    def test_single_legacy_question_records_artifact_level_result(self) -> None:
+        selected = {
+            "title": "Tinkers' Construct - Modrinth",
+            "url": "https://modrinth.com/mod/tinkers-construct",
+            "snippet": "",
+        }
+        versions = [
+            {
+                "version_number": "2.13.0",
+                "date_published": "2020-01-01T00:00:00Z",
+                "game_versions": ["1.12.2"],
+                "loaders": ["forge"],
+            }
+        ]
+        original_provider = web_search.provider_web_search
+        try:
+            web_search.provider_web_search = lambda *_args, **_kwargs: []
+            with patch("web_search.modrinth_candidate_search", return_value=[selected]) as search:
+                with patch("web_search.modrinth_versions", return_value=versions):
+                    results, plan = web_search.web_search_with_plan("Tinkers' Construct 1.12.2 Forge обновляется до сих пор?")
+
+            self.assertEqual(search.call_args.args[0], "Tinkers' Construct")
+            self.assertEqual(plan.legacy_freshness[0].status, "stale_for_target_version")
+            self.assertEqual(results[0]["legacy_status"], "stale_for_target_version")
+        finally:
+            web_search.provider_web_search = original_provider
+
+    def test_legacy_minecraft_search_plan_expands_artifact_queries(self) -> None:
+        plan = build_search_plan("Minecraft 1.12.2 Forge моды обновляются до сих пор 2024-2025")
+        joined = "\n".join(plan.queries)
+
+        self.assertIn("Minecraft forge 1.12.2 mods updated 2024", joined)
+        self.assertIn("site:curseforge.com/minecraft/mc-mods 1.12.2 updated 2024", joined)
+        self.assertIn("site:modrinth.com/mod 1.12.2 Forge updated", joined)
+
+    def test_legacy_support_queries_expand_for_python_java_and_node(self) -> None:
+        python_plan = build_search_plan("Найди Python библиотеки, которые всё ещё поддерживают Python 3.7 в 2025")
+        java_plan = build_search_plan("Какие Java библиотеки ещё поддерживают Java 8 в 2025?")
+        node_plan = build_search_plan("Какие JS пакеты ещё поддерживают Node 16 в 2025?")
+
+        self.assertTrue(any("Python 3.7" in query and "requires-python" in query for query in python_plan.queries))
+        self.assertTrue(any("Java 8" in query and "Maven metadata" in query for query in java_plan.queries))
+        self.assertTrue(any("Node 16" in query and "engines" in query for query in node_plan.queries))
+
+    def test_context_reset_message_does_not_continue_legacy_topic(self) -> None:
+        self.assertTrue(is_context_reset_message("Привет"))
+        self.assertFalse(web_search.should_use_web_search("Привет"))
+
     def test_malformed_modrinth_versions_log_and_return_empty(self) -> None:
         with patch("web_search.http_get_json", return_value={"bad": "shape"}):
             with self.assertLogs("web_search", level="INFO") as logs:

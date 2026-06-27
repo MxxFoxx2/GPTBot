@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 import json
 import logging
 import re
@@ -350,6 +351,7 @@ class SearchPlan:
     candidate_pool_target: int = 0
     verified_candidates: list["CandidateVerification"] = field(default_factory=list)
     latest_versions: list["VersionResolution"] = field(default_factory=list)
+    legacy_freshness: list["LegacyFreshnessResult"] = field(default_factory=list)
     verification_notes: list[str] = field(default_factory=list)
 
 
@@ -390,6 +392,26 @@ class VersionResolution:
     all_matching_versions_sample: list[str] = field(default_factory=list)
     confidence: str = "low"
     notes: str = ""
+
+
+@dataclass
+class LegacyFreshnessWindow:
+    cutoff_date: date
+    upper_date: date | None = None
+
+
+@dataclass
+class LegacyFreshnessResult:
+    entity_name: str
+    requested_game_version: str
+    requested_loader: str | None
+    cutoff_date: date
+    status: str
+    latest_matching_artifact_version: str | None
+    latest_matching_artifact_date: str | None
+    source_url: str | None
+    evidence_label: str
+    notes: list[str]
 
 
 @dataclass
@@ -1024,6 +1046,60 @@ def looks_like_latest_version_lookup(query: str) -> bool:
     return any(marker in normalized for marker in LATEST_VERSION_MARKERS)
 
 
+def looks_like_legacy_freshness_query(query: str, constraints: SearchConstraints | None = None) -> bool:
+    normalized = query.lower()
+    has_legacy_target = bool(
+        (constraints and constraints.game_version)
+        or re.search(r"\b(?:python|node|java)\s*\d+(?:\.\d+)?\b", normalized)
+        or "legacy" in normalized
+        or "1.12.2" in normalized
+    )
+    freshness_markers = (
+        "до сих пор",
+        "всё ещё",
+        "все еще",
+        "живые",
+        "живой",
+        "обновля",
+        "поддержива",
+        "активн",
+        "maintained",
+        "still maintained",
+        "still support",
+        "updated",
+        "active",
+        "fresh",
+        "2024",
+        "2025",
+    )
+    return has_legacy_target and any(marker in normalized for marker in freshness_markers)
+
+
+def parse_legacy_cutoff_window(query: str, today: date | None = None) -> LegacyFreshnessWindow:
+    today = today or now_local().date()
+    normalized = query.lower().replace("–", "-").replace("—", "-")
+    range_match = re.search(r"\b(20\d{2})\s*-\s*(20\d{2})\b", normalized)
+    if range_match:
+        start_year = int(range_match.group(1))
+        end_year = int(range_match.group(2))
+        return LegacyFreshnessWindow(date(start_year, 1, 1), date(end_year, 12, 31))
+
+    after_match = re.search(r"(?:после|after)\s+(20\d{2})\b", normalized)
+    if after_match:
+        return LegacyFreshnessWindow(date(int(after_match.group(1)) + 1, 1, 1))
+
+    in_year_match = re.search(r"(?:\bв|\bin)\s+(20\d{2})\b", normalized)
+    if in_year_match:
+        year = int(in_year_match.group(1))
+        return LegacyFreshnessWindow(date(year, 1, 1), date(year, 12, 31))
+
+    since_match = re.search(r"(?:\bс|\bsince|from)\s+(20\d{2})\b", normalized)
+    if since_match:
+        return LegacyFreshnessWindow(date(int(since_match.group(1)), 1, 1))
+
+    return LegacyFreshnessWindow(today - timedelta(days=730))
+
+
 def looks_like_negative_claim(answer: str) -> bool:
     normalized = answer.lower()
     return any(marker in normalized for marker in NEGATIVE_CLAIM_MARKERS)
@@ -1047,6 +1123,20 @@ def minecraft_search_variants(query: str) -> list[str]:
         variants.append(f"minecraft {topic} addons {suffix}".strip())
     if allows_unofficial_sources(query) or has_minecraft_addon_intent(query):
         variants.append(f"minecraft unofficial community mods addons {suffix}".strip())
+    if looks_like_legacy_freshness_query(query, query_constraints(query, "minecraft_mods")):
+        legacy_suffix = suffix or version or "1.12.2"
+        variants.extend(
+            [
+                f"Minecraft {legacy_suffix} mods updated 2024",
+                f"Minecraft {legacy_suffix} mods updated 2025",
+                f"Minecraft {legacy_suffix} maintained mods",
+                f"Minecraft {legacy_suffix} legacy fork",
+                f"Forge {version or '1.12.2'} tech mods updated",
+                f"site:curseforge.com/minecraft/mc-mods {version or '1.12.2'} updated 2024",
+                f"site:modrinth.com/mod {version or '1.12.2'} Forge updated",
+                f"GitHub Minecraft {version or '1.12.2'} maintained fork",
+            ]
+        )
     return [variant for variant in variants if variant]
 
 
@@ -1083,6 +1173,37 @@ def programming_search_variants(query: str) -> list[str]:
             )
         else:
             variants.extend(["popular JavaScript libraries npm GitHub", "best TypeScript packages npm"])
+    if looks_like_legacy_freshness_query(query):
+        if "python" in normalized:
+            version = re.search(r"python\s*(\d+(?:\.\d+)?)", normalized)
+            target = f"Python {version.group(1)}" if version else "legacy Python"
+            variants.extend(
+                [
+                    f"{target} packages still supported classifiers 2025",
+                    f"{target} latest matching package version requires-python",
+                    f"{target} support policy release notes",
+                ]
+            )
+        if "java" in normalized:
+            version = re.search(r"java\s*(\d+)", normalized)
+            target = f"Java {version.group(1)}" if version else "legacy Java"
+            variants.extend(
+                [
+                    f"{target} libraries still supported 2025 Maven metadata",
+                    f"{target} compatibility release notes",
+                    f"{target} minimum runtime supported libraries",
+                ]
+            )
+        if any(marker in normalized for marker in ("node", "npm", "javascript", "js ")):
+            version = re.search(r"node\s*(\d+)", normalized)
+            target = f"Node {version.group(1)}" if version else "legacy Node"
+            variants.extend(
+                [
+                    f"{target} npm packages still supported 2025 engines",
+                    f"{target} package engines compatibility",
+                    f"{target} release notes support policy",
+                ]
+            )
     return variants
 
 
@@ -1148,12 +1269,16 @@ def profile_search_variants(query: str, profile: DomainProfile) -> list[str]:
 
 def build_search_plan(query: str) -> SearchPlan:
     profile = select_domain_profile(query)
+    constraints = query_constraints(query, profile.name)
     allow_unofficial = allows_unofficial_sources(query) or (
         profile.name == "minecraft_mods"
         and has_minecraft_addon_intent(query)
         and not looks_like_fact_locked_search(query)
     )
-    max_queries = 8 if looks_like_recommendation_search(query) else max(1, 1 + WEB_SEARCH_RECOMMENDATION_EXTRA_QUERIES)
+    if looks_like_legacy_freshness_query(query, constraints):
+        max_queries = 10
+    else:
+        max_queries = 8 if looks_like_recommendation_search(query) else max(1, 1 + WEB_SEARCH_RECOMMENDATION_EXTRA_QUERIES)
     raw_queries = [
         query,
         *profile_search_variants(query, profile),
@@ -1214,7 +1339,7 @@ def unique_search_results(results: list[dict[str, str]], limit: int = WEB_SEARCH
             "published_date": result.get("published_date", "").strip(),
             "score": result.get("score", "").strip(),
         }
-        for key in ("reader_text", "verification", "latest_matching_version"):
+        for key in ("reader_text", "verification", "latest_matching_version", "legacy_status", "evidence_label", "legacy_notes"):
             if result.get(key):
                 item[key] = result.get(key, "").strip()
         unique.append(item)
@@ -1589,6 +1714,203 @@ def latest_modrinth_version(project_slug: str, constraints: SearchConstraints) -
     )
 
 
+LEGACY_FRESHNESS_LABELS = {
+    "active_for_target_version": "[Активно для target version]",
+    "stale_for_target_version": "[Устарело для target version]",
+    "active_project_but_stale_target_version": "[Проект живой, но target version не подтверждена]",
+    "fork_active": "[Активный форк]",
+    "addon_active_base_stale": "[Аддон активен, база не подтверждена]",
+    "unknown": "[Не подтверждено]",
+}
+
+
+def parse_iso_date(value: str | None) -> date | None:
+    if not value:
+        return None
+    match = re.search(r"(\d{4})-(\d{2})-(\d{2})", value)
+    if not match:
+        return None
+    try:
+        return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    except ValueError:
+        return None
+
+
+def artifact_in_window(value: str | None, window: LegacyFreshnessWindow) -> bool:
+    parsed = parse_iso_date(value)
+    if not parsed or parsed < window.cutoff_date:
+        return False
+    if window.upper_date and parsed > window.upper_date:
+        return False
+    return True
+
+
+def legacy_label(status: str, game_version: str) -> str:
+    label = LEGACY_FRESHNESS_LABELS.get(status, LEGACY_FRESHNESS_LABELS["unknown"])
+    return label.replace("target version", game_version or "target version")
+
+
+def version_source_url(project_slug: str, version_number: str | None) -> str:
+    if version_number:
+        return f"https://modrinth.com/mod/{project_slug}/version/{urllib.parse.quote(version_number, safe='')}"
+    return f"https://modrinth.com/mod/{project_slug}/versions"
+
+
+def legacy_entity_from_query(query: str, constraints: SearchConstraints) -> str:
+    cleaned = re.sub(r"\b1\.\d+(?:\.\d+)?\b", " ", query, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\b(?:minecraft|майнкрафт|forge|fabric|neoforge|quilt)\b", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\b20\d{2}(?:\s*[-–—]\s*20\d{2})?\b", " ", cleaned)
+    cleaned = re.sub(
+        r"\b(?:latest|current|last|version|updated|maintained|active|still|support|supports|supported|in|after|since)\b",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"(?:до сих пор|всё ещё|все еще|обновля\w*|поддержива\w*|активн\w*|жив\w*|после|есть ли|ли)",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"[?!.+():;,/\\]+", " ", cleaned)
+    cleaned = normalize_entity_name(cleaned)
+    if is_generic_entity_name(cleaned):
+        return ""
+    return cleaned
+
+
+def classify_legacy_relation(entity_name: str, query: str) -> str:
+    normalized = " ".join((entity_name, query)).lower()
+    if any(marker in normalized for marker in ("fork", "port", "continuation", "форк", "порт")):
+        return "fork"
+    if any(marker in normalized for marker in ("addon", "addons", "аддон", "extension", "расширен")):
+        return "addon"
+    return "original"
+
+
+def resolve_legacy_freshness(
+    entity_name: str,
+    constraints: SearchConstraints,
+    cutoff_date: date,
+    upper_date: date | None = None,
+) -> LegacyFreshnessResult:
+    window = LegacyFreshnessWindow(cutoff_date, upper_date)
+    requested_loader = constraints.loader or None
+    target_version = constraints.game_version
+    relation = classify_legacy_relation(entity_name, constraints.raw_query)
+    notes: list[str] = []
+
+    hits = modrinth_candidate_search(entity_name, constraints, 5)
+    selected = next((item for item in hits if normalized_name_contains(item, entity_name)), None)
+    if not selected:
+        curseforge = provider_web_search(
+            f"{entity_name} CurseForge {target_version} files latest",
+            WEB_SEARCH_MAX_RESULTS,
+            search_depth=TAVILY_SEARCH_DEPTH,
+            include_domains=["curseforge.com"],
+        )
+        selected_cf = next((item for item in curseforge if normalized_name_contains(item, entity_name)), None)
+        if selected_cf:
+            candidate_date = selected_cf.get("published_date") or ""
+            status = "active_for_target_version" if artifact_in_window(candidate_date, window) else "unknown"
+            if status == "unknown":
+                notes.append("CurseForge result was found, but no artifact date was confirmed from the search payload.")
+            return LegacyFreshnessResult(
+                entity_name=entity_name,
+                requested_game_version=target_version,
+                requested_loader=requested_loader,
+                cutoff_date=cutoff_date,
+                status=status,
+                latest_matching_artifact_version=None,
+                latest_matching_artifact_date=candidate_date or None,
+                source_url=selected_cf.get("url") or None,
+                evidence_label=legacy_label(status, target_version),
+                notes=notes,
+            )
+        return LegacyFreshnessResult(
+            entity_name=entity_name,
+            requested_game_version=target_version,
+            requested_loader=requested_loader,
+            cutoff_date=cutoff_date,
+            status="unknown",
+            latest_matching_artifact_version=None,
+            latest_matching_artifact_date=None,
+            source_url=None,
+            evidence_label=legacy_label("unknown", target_version),
+            notes=["No Modrinth or CurseForge artifact page was confirmed for the requested target version."],
+        )
+
+    slug = slug_from_modrinth_result(selected)
+    versions = modrinth_versions(slug)
+    matching = [item for item in versions if version_matches_constraints(item, constraints)]
+    matching.sort(key=lambda item: str(item.get("date_published") or ""), reverse=True)
+    in_window = [item for item in matching if artifact_in_window(str(item.get("date_published") or ""), window)]
+    all_versions = list(versions)
+    all_versions.sort(key=lambda item: str(item.get("date_published") or ""), reverse=True)
+
+    if in_window:
+        latest = in_window[0]
+        status = "active_for_target_version"
+    elif matching:
+        latest = matching[0]
+        status = "stale_for_target_version"
+        notes.append("A target-version artifact exists, but its date is outside the requested freshness window.")
+    else:
+        latest = None
+        project_latest_date = str(all_versions[0].get("date_published") or "") if all_versions else ""
+        if artifact_in_window(project_latest_date, window):
+            status = "active_project_but_stale_target_version"
+            notes.append("The project has recent versions, but none matched the requested game version/loader.")
+        else:
+            status = "unknown"
+            notes.append("No artifact matched the requested game version/loader.")
+
+    if relation == "fork" and status == "active_for_target_version":
+        status = "fork_active"
+        notes.append("The fresh artifact belongs to a fork/port/continuation, not necessarily the original project.")
+    elif relation == "addon" and status == "active_for_target_version":
+        status = "addon_active_base_stale"
+        notes.append("The addon artifact is fresh; this does not prove freshness of the base mod.")
+
+    version_number = str(latest.get("version_number") or "") if latest else ""
+    artifact_date = str(latest.get("date_published") or "") if latest else None
+    return LegacyFreshnessResult(
+        entity_name=entity_name,
+        requested_game_version=target_version,
+        requested_loader=requested_loader,
+        cutoff_date=cutoff_date,
+        status=status,
+        latest_matching_artifact_version=version_number or None,
+        latest_matching_artifact_date=artifact_date,
+        source_url=version_source_url(slug, version_number) if slug else None,
+        evidence_label=legacy_label(status, target_version),
+        notes=notes,
+    )
+
+
+def result_from_legacy_freshness(result: LegacyFreshnessResult) -> dict[str, str]:
+    artifact = result.latest_matching_artifact_version or "none confirmed"
+    artifact_date = result.latest_matching_artifact_date or "not confirmed"
+    notes = " ".join(result.notes)
+    snippet = (
+        f"Legacy freshness status: {result.status}. Evidence label: {result.evidence_label}. "
+        f"Latest matching artifact for {result.requested_game_version}: {artifact}. "
+        f"Artifact date: {artifact_date}. Cutoff: {result.cutoff_date.isoformat()}. {notes}"
+    ).strip()
+    return {
+        "title": f"{result.entity_name} legacy freshness",
+        "url": result.source_url or "",
+        "snippet": snippet,
+        "domain": result_domain(result.source_url or ""),
+        "published_date": result.latest_matching_artifact_date or "",
+        "score": "",
+        "latest_matching_version": result.latest_matching_artifact_version or "",
+        "legacy_status": result.status,
+        "evidence_label": result.evidence_label,
+        "legacy_notes": notes,
+    }
+
+
 # Result enrichment: Jina Reader
 
 def jina_reader_endpoint(url: str) -> str:
@@ -1904,6 +2226,42 @@ def add_related_item_results(
     return expanded
 
 
+def add_legacy_freshness_results(
+    query: str,
+    plan: SearchPlan,
+    results: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    constraints = query_constraints(query, plan.profile_name)
+    if constraints.profile_name != "minecraft_mods" or not constraints.game_version:
+        return results
+    window = parse_legacy_cutoff_window(query)
+    seen: set[str] = set()
+    candidates: list[str] = []
+    for result in results:
+        for entity in (title_entity(result.get("title", "")), slug_entity_from_url(result.get("url", ""))):
+            if not entity or entity.lower() in seen:
+                continue
+            seen.add(entity.lower())
+            candidates.append(entity)
+            if len(candidates) >= 10:
+                break
+        if len(candidates) >= 10:
+            break
+    if not candidates:
+        plan.verification_notes.append("Legacy freshness check found no stable candidate names to verify.")
+        return results
+
+    verified_results: list[dict[str, str]] = []
+    for candidate in candidates:
+        freshness = resolve_legacy_freshness(candidate, constraints, window.cutoff_date, window.upper_date)
+        plan.legacy_freshness.append(freshness)
+        if freshness.source_url:
+            verified_results.append(result_from_legacy_freshness(freshness))
+        else:
+            plan.verification_notes.append(f"{candidate}: {freshness.status}")
+    return [*verified_results, *results]
+
+
 def package_name_from_latest_query(query: str) -> str:
     cleaned = re.sub(r"[?!.]+$", "", query.strip())
     patterns = (
@@ -2029,6 +2387,16 @@ def web_search_with_plan(query: str) -> tuple[list[dict[str, str]], SearchPlan]:
         plan = SearchPlan(profile_name="single_query", queries=[query], candidate_pool_target=WEB_SEARCH_MAX_RESULTS)
         results = provider_web_search(query, WEB_SEARCH_MAX_RESULTS, search_depth=TAVILY_SEARCH_DEPTH)
         constraints = query_constraints(query, profile.name)
+        if looks_like_legacy_freshness_query(query, constraints):
+            entity = legacy_entity_from_query(query, constraints)
+            if entity and constraints.profile_name == "minecraft_mods" and constraints.game_version:
+                window = parse_legacy_cutoff_window(query)
+                freshness = resolve_legacy_freshness(entity, constraints, window.cutoff_date, window.upper_date)
+                plan.legacy_freshness.append(freshness)
+                if freshness.source_url:
+                    results.append(result_from_legacy_freshness(freshness))
+                else:
+                    plan.verification_notes.append(f"{entity}: {freshness.status}")
         focus_entity = package_name_from_latest_query(query) if looks_like_latest_version_lookup(query) else ""
         if focus_entity:
             version = latest_version_for_constraints(focus_entity, constraints)
@@ -2066,7 +2434,11 @@ def web_search_with_plan(query: str) -> tuple[list[dict[str, str]], SearchPlan]:
         else:
             results.extend(filter_results_for_profile(fetched, plan.profile_name))
     results = unique_search_results(results, result_limit)
-    results = add_missing_core_candidate_verifications(query, plan, results)
+    constraints = query_constraints(query, plan.profile_name)
+    if looks_like_legacy_freshness_query(query, constraints):
+        results = add_legacy_freshness_results(query, plan, results)
+    else:
+        results = add_missing_core_candidate_verifications(query, plan, results)
     results = add_related_item_results(query, plan, results)
     return unique_search_results(results, result_limit), plan
 
@@ -2111,6 +2483,12 @@ def web_search_context(
             lines.append(
                 "Latest-version resolver ran for constrained version questions. Treat latest as latest matching the requested constraints, not latest overall."
             )
+        if plan.legacy_freshness:
+            lines.append(
+                "Legacy freshness resolver ran. For legacy-version recency, artifact/file/version rows are authoritative; "
+                "do not treat project-level activity, newer Minecraft branches, forks, addons, dependencies, or GitHub main-branch commits "
+                "as proof that the requested target version is still updated."
+            )
         if plan.verification_notes:
             lines.append("Unconfirmed candidate notes: " + "; ".join(plan.verification_notes[:8]))
     lines.extend(
@@ -2124,6 +2502,10 @@ def web_search_context(
             "Do not write strong negative claims such as 'does not exist', 'does not support this version', or 'no official files' unless an exact entity lookup for the requested constraints was performed and the checked sources support that negative.",
             "If exact lookup is weak or missing, say that the current check did not confirm it and that a targeted project/registry page check is needed.",
             "For user corrections or contradictions, discard the old weak context for that entity and answer only after the fresh targeted lookup.",
+            "For legacy-version freshness questions, verify concrete artifacts/files/versions for the requested target version and cutoff date. "
+            "Separate original projects, forks/ports, addons, integrations, dependencies, and modpack-only patches.",
+            "Never say a legacy target version is still updated unless a matching artifact row has a source URL and freshness status. "
+            "If only a newer branch or project-wide update is found, say the target version was not confirmed by the checked artifacts.",
             "Never expose internal retrieval labels such as fact-locked, ALLOWED ENTITIES, selector mode, allow-list, validation, or graph.",
             "Do not use bracketed numeric citations like [1], [1, 4], or [1, 4, 5] in the final answer.",
         ]
@@ -2151,6 +2533,12 @@ def web_search_context(
             meta.append(f"Verification: {result['verification']}")
         if result.get("latest_matching_version"):
             meta.append(f"Latest matching version: {result['latest_matching_version']}")
+        if result.get("legacy_status"):
+            meta.append(f"Legacy freshness status: {result['legacy_status']}")
+        if result.get("evidence_label"):
+            meta.append(f"Evidence label: {result['evidence_label']}")
+        if result.get("legacy_notes"):
+            meta.append(f"Legacy notes: {result['legacy_notes']}")
         meta_text = "\n".join(meta)
         if meta_text:
             meta_text = f"\n{meta_text}"
@@ -2375,6 +2763,8 @@ def exact_lookup_was_recorded(context: WebSearchAugmentation) -> bool:
         return False
     if any(candidate.include_in_answer for candidate in plan.verified_candidates):
         return True
+    if any(item.source_url and item.status != "unknown" for item in plan.legacy_freshness):
+        return True
     return any(version.confidence == "high" and bool(version.source_url) for version in plan.latest_versions)
 
 
@@ -2513,6 +2903,9 @@ async def text_with_optional_web_search(
             "If search context is weak or empty, say that clearly. "
             "If a user points out a missed entity or disputes a version, rely on the fresh targeted lookup in this context; do not repeat an older weak negative. "
             "Never turn absence from broad results into 'does not exist' or 'does not support this version' unless exact lookup evidence supports that. "
+            "For legacy-version freshness, check artifact/file/version evidence for the requested target version, not only project activity. "
+            "Use freshness statuses and source URLs when saying whether a target version is active, stale, a fork/port, addon-only, or unknown. "
+            "Do not mix original projects, forks, addons, integrations, dependencies, and modpack-only patches. "
             "For large recommendation lists, use concise categorized sections only if there are confirmed items for them; do not output empty sections. "
             "Do not include bracketed numeric source citations like [1, 4, 5]."
         ),
