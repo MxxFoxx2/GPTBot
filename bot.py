@@ -375,15 +375,17 @@ async def consume_request(user_id: int) -> tuple[bool, str]:
     if is_active_subscription(user["subscription_until"]):
         return True, "lux"
     async with aiosqlite.connect(DB_PATH) as db:
-        if int(user["free_requests_left"]) > 0:
-            await db.execute("UPDATE users SET free_requests_left = free_requests_left - 1 WHERE user_id = ?", (user_id,))
-            await db.commit()
-            return True, "free"
-        if int(user["bonus_requests_left"]) > 0:
-            await db.execute("UPDATE users SET bonus_requests_left = bonus_requests_left - 1 WHERE user_id = ?", (user_id,))
-            await db.commit()
-            return True, "bonus"
-    return False, "none"
+        await db.execute("BEGIN IMMEDIATE")
+        for column, source in (("free_requests_left", "free"), ("bonus_requests_left", "bonus")):
+            cur = await db.execute(
+                f"UPDATE users SET {column} = {column} - 1 WHERE user_id = ? AND {column} > 0",
+                (user_id,),
+            )
+            if cur.rowcount:
+                await db.commit()
+                return True, source
+        await db.rollback()
+        return False, "none"
 
 
 async def refund_request(user_id: int, source: str) -> None:
