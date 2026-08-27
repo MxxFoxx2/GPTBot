@@ -229,6 +229,91 @@ class ReferralAbuseProtectionTests(unittest.TestCase):
         asyncio.run(scenario())
 
 
+class RequestConsumptionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        config.BOT_TOKEN = "123456:TEST_TOKEN"
+        cls.bot_module = importlib.import_module("bot")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        asyncio.run(cls.bot_module.bot.session.close())
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.old_db_path = self.bot_module.DB_PATH
+        self.bot_module.DB_PATH = f"{self.temp_dir.name}/test.sqlite3"
+        asyncio.run(self.bot_module.init_db())
+
+    def tearDown(self) -> None:
+        self.bot_module.DB_PATH = self.old_db_path
+        self.temp_dir.cleanup()
+
+    async def _set_balance(self, user_id: int, column: str, amount: int) -> None:
+        async with aiosqlite.connect(self.bot_module.DB_PATH) as db:
+            await db.execute(f"UPDATE users SET {column} = ? WHERE user_id = ?", (amount, user_id))
+            await db.commit()
+
+    def test_parallel_consumption_never_exceeds_balance(self) -> None:
+        async def scenario() -> None:
+            await self.bot_module.ensure_user(fake_tg_user(1, "user"))
+            await self._set_balance(1, "free_requests_left", 3)
+
+            results = await asyncio.gather(*(self.bot_module.consume_request(1) for _ in range(10)))
+
+            allowed = [result for result in results if result[0]]
+            self.assertEqual(len(allowed), 3)
+            user = await self.bot_module.get_user(1)
+            self.assertEqual(int(user["free_requests_left"]), 0)
+
+        asyncio.run(scenario())
+
+    def test_bonus_requests_are_consumed_after_free_balance_is_exhausted(self) -> None:
+        async def scenario() -> None:
+            await self.bot_module.ensure_user(fake_tg_user(1, "user"))
+            await self._set_balance(1, "free_requests_left", 1)
+            await self._set_balance(1, "bonus_requests_left", 2)
+
+            sources = []
+            for _ in range(4):
+                allowed, source = await self.bot_module.consume_request(1)
+                if allowed:
+                    sources.append(source)
+
+            self.assertEqual(sources, ["free", "bonus", "bonus"])
+            user = await self.bot_module.get_user(1)
+            self.assertEqual(int(user["free_requests_left"]), 0)
+            self.assertEqual(int(user["bonus_requests_left"]), 0)
+
+        asyncio.run(scenario())
+
+    def test_consumption_is_denied_when_balance_is_zero(self) -> None:
+        async def scenario() -> None:
+            await self.bot_module.ensure_user(fake_tg_user(1, "user"))
+            await self._set_balance(1, "free_requests_left", 0)
+            await self._set_balance(1, "bonus_requests_left", 0)
+
+            allowed, source = await self.bot_module.consume_request(1)
+
+            self.assertFalse(allowed)
+            self.assertEqual(source, "none")
+
+        asyncio.run(scenario())
+
+    def test_refund_restores_consumed_request(self) -> None:
+        async def scenario() -> None:
+            await self.bot_module.ensure_user(fake_tg_user(1, "user"))
+
+            allowed, source = await self.bot_module.consume_request(1)
+            self.assertTrue(allowed)
+            await self.bot_module.refund_request(1, source)
+
+            user = await self.bot_module.get_user(1)
+            self.assertEqual(int(user["free_requests_left"]), self.bot_module.BASE_DAILY_LIMIT)
+
+        asyncio.run(scenario())
+
+
 class FakeNimClient:
     payload: object = {}
     status_code = 200
